@@ -312,3 +312,59 @@ def test_fit_saves_the_average_of_the_best_checkpoint(tmp_path) -> None:
     live = best["state_dict"][name]
     assert not torch.allclose(saved["shadow"][name], live)
     assert callback.updates > 0
+
+
+def _average_trainer(evaluate: str):
+    from cuvis_ai_core.training.config import OptimizerConfig, TrainingConfig
+    from cuvis_ai_core.training.trainers import GradientTrainer
+    from cuvis_ai_schemas.training import EmaConfig
+
+    pipeline = CuvisPipeline("ema_apply")
+    node, loss = _Mean(name="mean"), _Loss(name="loss")
+    pipeline.connect(node.outputs.out, loss.value)
+    trainer = GradientTrainer(
+        pipeline=pipeline,
+        datamodule=_Data(),
+        loss_nodes=[loss],
+        training_config=TrainingConfig(
+            optimizer=OptimizerConfig(name="sgd", lr=0.1),
+            ema=EmaConfig(evaluate=evaluate),
+        ),
+    )
+    return trainer, node
+
+
+@needs_ema_schema
+def test_apply_checkpoint_average_leaves_live_weights_with_evaluate_live() -> None:
+    trainer, node = _average_trainer(evaluate="live")
+    live_weight = float(node.weight)
+    checkpoint = {
+        "callbacks": {
+            EMA_STATE_KEY: {
+                "evaluate": "live",
+                "updates": 3,
+                "shadow": {"mean.weight": torch.tensor(99.0)},
+            }
+        }
+    }
+    applied = trainer._apply_checkpoint_average(checkpoint, "dummy.ckpt")
+    assert applied is False
+    assert float(node.weight) == live_weight
+
+
+@needs_ema_schema
+def test_apply_checkpoint_average_leaves_live_weights_with_zero_updates() -> None:
+    trainer, node = _average_trainer(evaluate="ema")
+    live_weight = float(node.weight)
+    checkpoint = {
+        "callbacks": {
+            EMA_STATE_KEY: {
+                "evaluate": "ema",
+                "updates": 0,
+                "shadow": {"mean.weight": torch.tensor(99.0)},
+            }
+        }
+    }
+    applied = trainer._apply_checkpoint_average(checkpoint, "dummy.ckpt")
+    assert applied is False
+    assert float(node.weight) == live_weight
