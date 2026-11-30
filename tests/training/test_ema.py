@@ -208,6 +208,52 @@ def test_checkpoint_state_round_trip_resumes_the_average() -> None:
     assert callback.state_key == EMA_STATE_KEY
 
 
+def test_resumed_state_is_applied_to_a_standalone_validation_run() -> None:
+    """restore-trainrun --checkpoint-path runs trainer.validate/test(ckpt_path=...),
+    which never calls on_fit_start; the resumed average has to reach the module
+    through on_validation_start / on_test_start too, or those runs score the
+    live weights instead of the restored average."""
+    from pytorch_lightning.trainer.states import TrainerFn
+
+    model = _model()
+    callback = EmaCallback(_config(decay=0.5, tau=0.0))
+    trainer = _start(callback, model)
+    _step(callback, trainer, model)
+    _step(callback, trainer, model)
+    state = callback.state_dict()
+
+    resumed = EmaCallback(_config(decay=0.5, tau=0.0))
+    resumed.load_state_dict(state)
+    validate_trainer = SimpleNamespace(
+        global_step=0, state=SimpleNamespace(fn=TrainerFn.VALIDATING)
+    )
+    fresh_model = copy.deepcopy(model)
+    live = _floats(fresh_model)
+    resumed.on_validation_start(validate_trainer, fresh_model)
+    assert resumed.updates == 2
+    resumed.on_validation_epoch_start(validate_trainer, fresh_model)
+    assert all(
+        torch.equal(_floats(fresh_model)[k], callback.shadow[k])
+        for k in callback.shadow
+    )
+    resumed.on_validation_epoch_end(validate_trainer, fresh_model)
+    assert all(torch.equal(_floats(fresh_model)[k], live[k]) for k in live)
+
+    resumed_for_test = EmaCallback(_config(decay=0.5, tau=0.0))
+    resumed_for_test.load_state_dict(state)
+    test_trainer = SimpleNamespace(
+        global_step=0, state=SimpleNamespace(fn=TrainerFn.TESTING)
+    )
+    fresh_model_2 = copy.deepcopy(model)
+    resumed_for_test.on_test_start(test_trainer, fresh_model_2)
+    assert resumed_for_test.updates == 2
+    resumed_for_test.on_test_epoch_start(test_trainer, fresh_model_2)
+    assert all(
+        torch.equal(_floats(fresh_model_2)[k], callback.shadow[k])
+        for k in callback.shadow
+    )
+
+
 @needs_ema_schema
 def test_runtime_callbacks_add_the_average_before_the_post_fit_step() -> None:
     from cuvis_ai_schemas.training import EmaConfig, TrainingConfig

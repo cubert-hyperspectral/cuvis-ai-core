@@ -24,6 +24,7 @@ from typing import Any
 
 import torch
 from pytorch_lightning import Callback, LightningModule, Trainer
+from pytorch_lightning.trainer.states import TrainerFn
 
 #: Key of the callback's state in a Lightning checkpoint (``checkpoint["callbacks"]``).
 EMA_STATE_KEY = "EmaCallback"
@@ -79,22 +80,43 @@ class EmaCallback(Callback):
         return EMA_STATE_KEY
 
     # -- lifecycle ---------------------------------------------------------------
+    def _consume_pending(self, trainer: Trainer, pl_module: LightningModule) -> None:
+        """Apply a resumed checkpoint's average, dropping shadow names the module lacks."""
+        live = ema_tensors(pl_module)
+        self.shadow = {
+            name: value.to(live[name].device).clone()
+            for name, value in self._pending["shadow"].items()
+            if name in live
+        }
+        self.updates = int(self._pending["updates"])
+        self._last_step = int(self._pending["last_step"])
+        self._pending = None
+
     def on_fit_start(self, trainer: Trainer, pl_module: LightningModule) -> None:
         """Start the average from the live weights, or from a resumed checkpoint."""
-        live = ema_tensors(pl_module)
         if self._pending is not None:
-            self.shadow = {
-                name: value.to(live[name].device).clone()
-                for name, value in self._pending["shadow"].items()
-                if name in live
-            }
-            self.updates = int(self._pending["updates"])
-            self._last_step = int(self._pending["last_step"])
-            self._pending = None
+            self._consume_pending(trainer, pl_module)
             return
+        live = ema_tensors(pl_module)
         self.shadow = {name: t.detach().clone() for name, t in live.items()}
         self.updates = 0
         self._last_step = int(trainer.global_step)
+
+    def on_validation_start(self, trainer: Trainer, pl_module: LightningModule) -> None:
+        """Apply a resumed average for a standalone ``validate()`` (outside ``fit()``).
+
+        ``on_fit_start`` is the only other place a resumed state is consumed, and
+        Lightning never calls it for ``trainer.validate(ckpt_path=...)``, so a
+        pending average would otherwise sit unused and the run would score the
+        live weights instead of the one the checkpoint was chosen by.
+        """
+        if self._pending is not None and trainer.state.fn != TrainerFn.FITTING:
+            self._consume_pending(trainer, pl_module)
+
+    def on_test_start(self, trainer: Trainer, pl_module: LightningModule) -> None:
+        """Apply a resumed average for a standalone ``test()``; see ``on_validation_start``."""
+        if self._pending is not None and trainer.state.fn != TrainerFn.FITTING:
+            self._consume_pending(trainer, pl_module)
 
     def on_train_batch_end(
         self,
