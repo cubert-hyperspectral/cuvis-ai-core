@@ -316,7 +316,7 @@ TRAINED_PIPELINES: tuple[PluginWeightEntry, ...] = (
         yaml_path="dinomaly_bedding_all6.yaml",
         yaml_sha256="90e45074be10d0f1638a195c803e7b3658fa448c2d6a071ad4fb9148ceb35ab3",
         yaml_size=3392,
-        license="unspecified",
+        license="Apache-2.0",
         description=(
             "Dinomaly pipeline trained on the X4 SWIR bedding foreign-object dataset; the "
             ".pt plus its pipeline yaml, loaded through the pipeline picker's trained-weights "
