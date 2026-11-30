@@ -135,6 +135,21 @@ def test_a_parameter_in_two_groups_stays_in_the_first() -> None:
     assert [g["lr"] for g in optimizer.param_groups] == [0.3, 0.4]
 
 
+def test_a_parameter_listed_twice_in_one_group_lands_once() -> None:
+    def groups(node, base_lr):
+        return [{"params": [node.head, node.head], "lr": 0.1}]
+
+    optimizer, node = _optimizer(groups)
+    group_params = optimizer.param_groups[0]["params"]
+    assert _names(optimizer.param_groups[0], node) == ["head"]
+    assert len(group_params) == 1
+
+    node.head.grad = torch.tensor(1.0)
+    sgd = torch.optim.SGD(group_params, lr=0.1)
+    sgd.step()
+    assert node.head.item() == pytest.approx(1.9)
+
+
 def test_a_single_tensor_as_params_is_accepted() -> None:
     optimizer, node = _optimizer(lambda n, lr: [{"params": n.head, "lr": 0.3}])
     assert _names(optimizer.param_groups[0], node) == ["head"]

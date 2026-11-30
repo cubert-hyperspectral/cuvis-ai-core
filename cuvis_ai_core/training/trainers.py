@@ -638,13 +638,15 @@ class GradientTrainer(pl.LightningModule):
                 members = group["params"]
                 if isinstance(members, torch.Tensor):
                     members = [members]
-                members = [
-                    p for p in members if id(p) in trainable and id(p) not in claimed
-                ]
-                if not members:
+                accepted = []
+                for p in members:
+                    if id(p) not in trainable or id(p) in claimed:
+                        continue
+                    claimed.add(id(p))
+                    accepted.append(p)
+                if not accepted:
                     continue
-                claimed.update(id(p) for p in members)
-                groups.append({**group, "params": members})
+                groups.append({**group, "params": accepted})
         if not groups:
             return params
         rest = [p for p in params if id(p) not in claimed]
