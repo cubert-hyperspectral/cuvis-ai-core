@@ -265,11 +265,16 @@ class GradientTrainer(pl.LightningModule):
         the post-fit steps calibrate, evaluate and save. Returns whether it was applied.
         """
         state = (checkpoint.get("callbacks") or {}).get(EMA_STATE_KEY)
-        if (
-            not state
-            or state.get("evaluate") != "ema"
-            or int(state.get("updates", 0)) == 0
-        ):
+        if not state:
+            ema = self.training_config.ema
+            if ema is not None and str(getattr(ema, "evaluate", "")) == "ema":
+                logger.warning(
+                    f"{path} was chosen by its weight average's metrics, but the "
+                    "checkpoint file has no EMA state (ModelCheckpoint with "
+                    "save_weights_only=True drops it); using its live weights."
+                )
+            return False
+        if state.get("evaluate") != "ema" or int(state.get("updates", 0)) == 0:
             return False
         missing = copy_into(self, state.get("shadow") or {})
         if missing:

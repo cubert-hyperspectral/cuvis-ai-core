@@ -296,6 +296,41 @@ def test_load_best_checkpoint_refuses_a_foreign_state_dict(tmp_path):
     assert _live_weight(trainer) == 1.0
 
 
+@needs_ema_schema
+def test_load_best_checkpoint_warns_when_ema_state_is_missing_from_the_file(tmp_path):
+    """save_weights_only=True drops Lightning's "callbacks" dict, so a checkpoint
+    from an evaluate: ema run can lack the EMA state load_best_checkpoint needs;
+    the live weights are used, and that has to be said, not left silent."""
+    from types import SimpleNamespace
+
+    from loguru import logger
+
+    from cuvis_ai_schemas.training import EmaConfig
+
+    trainer = _trainer(TrainingConfig(ema=EmaConfig(evaluate="ema")))
+    state = {
+        key: torch.full_like(value, 2.0) for key, value in trainer.state_dict().items()
+    }
+    path = tmp_path / "weights_only.ckpt"
+    torch.save({"state_dict": state, "epoch": 1}, path)  # no "callbacks" key
+    trainer.trainer = SimpleNamespace(checkpoint_callback=_checkpoint_callback(path))
+
+    messages: list[str] = []
+    handle = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+    try:
+        restored = trainer.load_best_checkpoint()
+    finally:
+        logger.remove(handle)
+
+    assert restored.restored is True
+    assert _live_weight(trainer) == 2.0  # the live weights, not an average
+    assert (
+        len(messages) == 1
+        and "live weights" in messages[0]
+        and path.name in messages[0]
+    )
+
+
 def test_build_trainer_installs_the_runtime_callbacks_once():
     """Every fit gets the memory log and the post-fit lifecycle, also a direct fit();
     an explicit PostFitCallback (the gRPC one with its queue sink) is not doubled."""
