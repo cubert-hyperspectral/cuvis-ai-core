@@ -266,7 +266,7 @@ class GradientTrainer(pl.LightningModule):
         """
         state = (checkpoint.get("callbacks") or {}).get(EMA_STATE_KEY)
         if not state:
-            ema = self.training_config.ema
+            ema = getattr(self.training_config, "ema", None)
             if ema is not None and str(getattr(ema, "evaluate", "")) == "ema":
                 logger.warning(
                     f"{path} was chosen by its weight average's metrics, but the "
