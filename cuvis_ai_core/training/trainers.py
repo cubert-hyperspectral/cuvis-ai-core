@@ -26,11 +26,12 @@ from cuvis_ai_core.training.evaluation import (
     frame_total,
 )
 from cuvis_ai_core.training.callbacks import build_runtime_callbacks
-from cuvis_ai_core.training.ema import EMA_STATE_KEY, copy_into
+from cuvis_ai_core.training.ema import EMA_STATE_KEY, EmaCallback, copy_into
 from cuvis_ai_core.training.post_fit import (
     CheckpointRestored,
     EmitFn,
     FrameProgress,
+    PostFitCallback,
     TrainEvent,
     TrainHook,
     log_event,
@@ -313,6 +314,31 @@ class GradientTrainer(pl.LightningModule):
             )
             if type(callback) not in present
         )
+        # The merge above can append an EmaCallback after a caller-supplied
+        # PostFitCallback (self.callbacks already had one, so its type was
+        # "present" and build_runtime_callbacks' own PostFitCallback was
+        # skipped, but its EmaCallback was not). Move every EmaCallback ahead
+        # of the first PostFitCallback: its on_train_end has to run first, or
+        # the average overwrites the weights the post-fit step just restored.
+        ema_callbacks = [
+            callback for callback in callbacks if isinstance(callback, EmaCallback)
+        ]
+        post_fit_index = next(
+            (
+                i
+                for i, callback in enumerate(callbacks)
+                if isinstance(callback, PostFitCallback)
+            ),
+            None,
+        )
+        if ema_callbacks and post_fit_index is not None:
+            rest = [callback for callback in callbacks if callback not in ema_callbacks]
+            insert_at = next(
+                i
+                for i, callback in enumerate(rest)
+                if isinstance(callback, PostFitCallback)
+            )
+            callbacks = rest[:insert_at] + ema_callbacks + rest[insert_at:]
         trainer_kwargs["callbacks"] = callbacks
 
         # Automatic checkpointing: enable whenever a checkpoint callback is

@@ -26,6 +26,12 @@ from cuvis_ai_schemas.enums import ExecutionStage
 from cuvis_ai_schemas.pipeline import PortSpec
 from cuvis_ai_schemas.training import CalibrationConfig
 
+schemas_training = pytest.importorskip("cuvis_ai_schemas.training")
+needs_ema_schema = pytest.mark.skipif(
+    not hasattr(schemas_training, "EmaConfig"),
+    reason="needs a cuvis-ai-schemas with TrainingConfig.ema",
+)
+
 
 class _TrainableNode(Node):
     """Minimal node carrying one trainable parameter."""
@@ -368,3 +374,30 @@ def test_fit_gives_the_runtime_post_fit_callback_the_trainrun_block():
     callbacks = mock_trainer_cls.call_args.kwargs["callbacks"]
     (post_fit,) = [c for c in callbacks if isinstance(c, PostFitCallback)]
     assert post_fit.calibration is block
+
+
+@needs_ema_schema
+def test_build_trainer_puts_the_ema_callback_before_an_explicit_post_fit_callback():
+    """restore-trainrun and the gRPC service pass their own PostFitCallback in
+    self.callbacks; the runtime EmaCallback must still land before it, or the
+    post-fit restore/calibrate/evaluate is overwritten by the end-of-training
+    average."""
+    from cuvis_ai_core.training.ema import EmaCallback
+    from cuvis_ai_core.training.post_fit import PostFitCallback
+    from cuvis_ai_schemas.training import EmaConfig
+
+    own = PostFitCallback()
+    trainer = GradientTrainer(
+        pipeline=_pipeline(),
+        datamodule=_MockDataModule(),
+        loss_nodes=[],
+        training_config=TrainingConfig(max_epochs=1, ema=EmaConfig()),
+        callbacks=[own],
+    )
+    with patch("cuvis_ai_core.training.trainers.pl.Trainer") as mock_trainer_cls:
+        mock_trainer_cls.return_value = MagicMock()
+        trainer.fit()
+    callbacks = mock_trainer_cls.call_args.kwargs["callbacks"]
+    kinds = [type(c) for c in callbacks]
+    assert EmaCallback in kinds
+    assert kinds.index(EmaCallback) < kinds.index(PostFitCallback)
