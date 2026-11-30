@@ -208,6 +208,32 @@ def test_checkpoint_state_round_trip_resumes_the_average() -> None:
     assert callback.state_key == EMA_STATE_KEY
 
 
+def test_resume_warns_when_the_module_lacks_a_shadow_tensor() -> None:
+    """A checkpoint's average can name a tensor the resuming module no longer has
+    (the pipeline changed between the run that wrote it and this one); dropping it
+    silently is the one case ``copy_into``'s callers all warn on, so this should too."""
+    from loguru import logger
+
+    model = _model()
+    callback = EmaCallback(_config(decay=0.5, tau=0.0))
+    trainer = _start(callback, model)
+    _step(callback, trainer, model)
+    state = callback.state_dict()
+    state["shadow"]["ghost_param"] = torch.zeros(1)
+
+    resumed = EmaCallback(_config(decay=0.5, tau=0.0))
+    resumed.load_state_dict(state)
+    messages: list[str] = []
+    handle = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+    try:
+        resumed.on_fit_start(SimpleNamespace(global_step=1), copy.deepcopy(model))
+    finally:
+        logger.remove(handle)
+
+    assert "ghost_param" not in resumed.shadow
+    assert len(messages) == 1 and "ghost_param" in messages[0]
+
+
 def test_resumed_state_is_applied_to_a_standalone_validation_run() -> None:
     """restore-trainrun --checkpoint-path runs trainer.validate/test(ckpt_path=...),
     which never calls on_fit_start; the resumed average has to reach the module

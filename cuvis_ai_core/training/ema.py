@@ -27,6 +27,7 @@ import math
 from typing import Any
 
 import torch
+from loguru import logger
 from pytorch_lightning import Callback, LightningModule, Trainer
 from pytorch_lightning.trainer.states import TrainerFn
 
@@ -87,9 +88,16 @@ class EmaCallback(Callback):
     def _consume_pending(self, trainer: Trainer, pl_module: LightningModule) -> None:
         """Apply a resumed checkpoint's average, dropping shadow names the module lacks."""
         live = ema_tensors(pl_module)
+        pending_shadow = self._pending["shadow"]
+        missing = [name for name in pending_shadow if name not in live]
+        if missing:
+            logger.warning(
+                f"The resumed weight average names {len(missing)} tensors the model "
+                f"lacks ({', '.join(missing[:3])}); the matching ones were applied."
+            )
         self.shadow = {
             name: value.to(live[name].device).clone()
-            for name, value in self._pending["shadow"].items()
+            for name, value in pending_shadow.items()
             if name in live
         }
         self.updates = int(self._pending["updates"])
