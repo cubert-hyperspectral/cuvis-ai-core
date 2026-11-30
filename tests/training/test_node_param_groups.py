@@ -170,10 +170,26 @@ def test_scheduler_scales_every_group() -> None:
     def groups(node, base_lr):
         return [{"params": [node.backbone], "lr": base_lr * 0.1}]
 
-    optimizer, _node = _optimizer(
-        groups, scheduler=SchedulerConfig(name="step", step_size=1, gamma=0.5)
+    pipeline = CuvisPipeline("param_groups")
+    node = _TwoParamNode(groups=groups, name="model")
+    loss = _LossNode(name="loss")
+    pipeline.connect(node.outputs.out, loss.value)
+    trainer = GradientTrainer(
+        pipeline=pipeline,
+        datamodule=pl.LightningDataModule(),
+        loss_nodes=[],
+        training_config=TrainingConfig(
+            max_epochs=4,
+            optimizer=OptimizerConfig(name="adamw", lr=0.01, weight_decay=0.05),
+            scheduler=SchedulerConfig(name="step", step_size=1, gamma=0.5),
+        ),
     )
-    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.5)
+    result = trainer.configure_optimizers()
+    optimizer = result["optimizer"]
+    scheduler_cfg = result["lr_scheduler"]
+    scheduler = (
+        scheduler_cfg["scheduler"] if isinstance(scheduler_cfg, dict) else scheduler_cfg
+    )
     optimizer.step()
     scheduler.step()
     assert [g["lr"] for g in optimizer.param_groups] == pytest.approx([0.0005, 0.005])
