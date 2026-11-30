@@ -15,6 +15,10 @@ choice are the average's; at the end of training the average replaces the live w
 and ``GradientTrainer.load_best_checkpoint`` applies the average saved with the best
 checkpoint. With ``evaluate == "live"`` everything runs on the live weights and the
 average is only kept in the checkpoints (``EmaCallback.state_dict``).
+
+The nearest built-in is Lightning's own ``EMAWeightAveraging``; this callback exists
+instead for the tau decay ramp, the per-optimizer-step (not per-epoch) update and the
+``evaluate`` swap, none of which the built-in offers.
 """
 
 from __future__ import annotations
