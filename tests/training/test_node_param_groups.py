@@ -150,6 +150,17 @@ def test_a_parameter_listed_twice_in_one_group_lands_once() -> None:
     assert node.head.item() == pytest.approx(1.9)
 
 
+def test_a_group_from_named_parameters_keeps_its_tensors() -> None:
+    def groups(node, base_lr):
+        named = list(node.named_parameters())
+        return [{"params": named, "lr": base_lr * 0.1}]
+
+    optimizer, node = _optimizer(groups)
+    first = optimizer.param_groups[0]
+    assert sorted(_names(first, node)) == ["backbone", "head"]
+    assert first["lr"] == pytest.approx(0.001)
+
+
 def test_a_single_tensor_as_params_is_accepted() -> None:
     optimizer, node = _optimizer(lambda n, lr: [{"params": n.head, "lr": 0.3}])
     assert _names(optimizer.param_groups[0], node) == ["head"]

@@ -639,7 +639,8 @@ class GradientTrainer(pl.LightningModule):
                 if isinstance(members, torch.Tensor):
                     members = [members]
                 accepted = []
-                for p in members:
+                for member in members:
+                    p = member[1] if isinstance(member, tuple) else member
                     if id(p) not in trainable or id(p) in claimed:
                         continue
                     claimed.add(id(p))
