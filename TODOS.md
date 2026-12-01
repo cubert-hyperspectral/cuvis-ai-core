@@ -233,9 +233,10 @@
   float buffers only; it has no decay warm-up without a custom `avg_fn`; it always validates and
   finally applies the average, where we offer `evaluate_with: live`; it writes the average into
   `checkpoint["state_dict"]` and the live weights under `current_model_state`, where we keep the
-  live weights in `state_dict` and the average in the callback's own checkpoint state; and its
-  epoch-end update lands before `ModelCheckpoint` saves in the same way ours does, so that part
-  needs no change on either side.
+  live weights in `state_dict` and the average in the callback's own checkpoint state; and it
+  applies the epoch-end update in `on_train_epoch_end`, before `ModelCheckpoint` saves, so with
+  `update_starting_at_epoch` set its epoch-end checkpoints hold an average one update past the
+  validated one, where ours defers that update to the next epoch's start.
 - **Pros:** One maintained callback instead of a parallel one; no module to keep in step with
   Lightning's own `Callback` lifecycle hooks as they change across releases.
 - **Cons:** A schemas and a core release once the switch happens, and every trainrun that reads

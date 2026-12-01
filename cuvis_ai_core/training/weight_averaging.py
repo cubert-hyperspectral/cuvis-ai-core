@@ -34,10 +34,12 @@ offers a decay warm-up (``decay_warmup_tau``), which the built-in has none of wi
 custom ``avg_fn``; it offers ``evaluate_with: live``, where the built-in always validates
 and finally applies the average; it keeps the live weights in ``checkpoint["state_dict"]``
 and the average under the callback's own checkpoint state, where the built-in writes the
-average into ``state_dict`` and the live weights under ``current_model_state``; and its
-epoch-end update has the same deferred ordering described above, which the built-in
-shares. Once the built-in closes these gaps, core switches to it and this module goes
-(tracked in ``TODOS.md``).
+average into ``state_dict`` and the live weights under ``current_model_state``; and it
+defers the epoch-end update as described above, where the built-in applies it in
+``on_train_epoch_end``, before ``ModelCheckpoint`` saves, so with
+``update_starting_at_epoch`` set an epoch-end checkpoint of the built-in holds an average
+one update past the one that was validated. Once the built-in closes these gaps, core
+switches to it and this module goes (tracked in ``TODOS.md``).
 """
 
 from __future__ import annotations
