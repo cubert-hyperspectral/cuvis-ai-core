@@ -56,7 +56,9 @@ WEIGHT_AVERAGING_STATE_KEY = "EMAWeightAveragingCallback"
 
 def tensors_to_average(module: torch.nn.Module) -> dict[str, torch.Tensor]:
     """The averaged tensors of ``module`` by name: trainable parameters, float buffers."""
-    tensors = {name: p for name, p in module.named_parameters() if p.requires_grad}
+    tensors: dict[str, torch.Tensor] = {
+        name: p for name, p in module.named_parameters() if p.requires_grad
+    }
     tensors.update(
         {name: b for name, b in module.named_buffers() if b.is_floating_point()}
     )
@@ -116,25 +118,39 @@ class EMAWeightAveragingCallback(Callback):
 
     # -- lifecycle ---------------------------------------------------------------
     def _consume_resumed_state(self, pl_module: LightningModule) -> None:
-        """Apply a resumed checkpoint's average, dropping averaged names the module lacks."""
+        """Apply a resumed checkpoint's average to the tensors both sides know.
+
+        Averaged names the module lacks are dropped. A tensor the saved average does not
+        cover (a parameter made trainable after the checkpoint was written) starts its
+        average from the live value, as on a fresh fit. Both cases are logged.
+        """
+        resumed = self._resumed_state
+        if resumed is None:
+            return
         live = tensors_to_average(pl_module)
-        resumed_averaged = self._resumed_state["averaged"]
+        resumed_averaged = resumed["averaged"]
         missing = [name for name in resumed_averaged if name not in live]
         if missing:
             logger.warning(
                 f"The resumed weight average names {len(missing)} tensors the model "
                 f"lacks ({', '.join(missing[:3])}); the matching ones were applied."
             )
+        uncovered = [name for name in live if name not in resumed_averaged]
+        if uncovered:
+            logger.warning(
+                f"The resumed weight average does not cover {len(uncovered)} tensors "
+                f"of the model ({', '.join(uncovered[:3])}); their average starts "
+                "from the live weights."
+            )
         self.averaged = {
             name: value.to(live[name].device).clone()
             for name, value in resumed_averaged.items()
             if name in live
         }
-        self.updates = int(self._resumed_state["updates"])
-        self._last_step = int(self._resumed_state["last_step"])
-        self._pending_epoch_update = bool(
-            self._resumed_state.get("pending_epoch_update", False)
-        )
+        self.averaged.update({name: live[name].detach().clone() for name in uncovered})
+        self.updates = int(resumed["updates"])
+        self._last_step = int(resumed["last_step"])
+        self._pending_epoch_update = bool(resumed.get("pending_epoch_update", False))
         self._resumed_state = None
 
     def on_fit_start(self, trainer: Trainer, pl_module: LightningModule) -> None:

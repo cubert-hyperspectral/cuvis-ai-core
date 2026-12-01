@@ -461,6 +461,38 @@ def test_resume_warns_when_the_module_lacks_an_averaged_tensor() -> None:
     assert len(messages) == 1 and "ghost_param" in messages[0]
 
 
+def test_resume_starts_the_average_of_tensors_the_checkpoint_did_not_cover() -> None:
+    """A parameter made trainable after the checkpoint was written has no saved
+    average. It starts from its live value, as on a fresh fit, takes part in later
+    updates and swaps, and the gap is logged rather than left silent."""
+    from loguru import logger
+
+    model = _model()
+    model[0].bias.requires_grad_(False)
+    callback = EMAWeightAveragingCallback(_config(decay=0.5, decay_warmup_tau=0.0))
+    trainer = _start(callback, model)
+    _optimizer_step(callback, trainer, model)
+    state = callback.state_dict()
+    assert "0.bias" not in state["averaged"]
+
+    resumed_model = copy.deepcopy(model)
+    resumed_model[0].bias.requires_grad_(True)
+    resumed = EMAWeightAveragingCallback(_config(decay=0.5, decay_warmup_tau=0.0))
+    resumed.load_state_dict(state)
+    messages: list[str] = []
+    handle = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+    try:
+        resume_trainer = SimpleNamespace(global_step=1, current_epoch=0)
+        resumed.on_fit_start(resume_trainer, resumed_model)
+    finally:
+        logger.remove(handle)
+
+    assert torch.equal(resumed.averaged["0.bias"], resumed_model[0].bias.detach())
+    assert len(messages) == 1 and "0.bias" in messages[0]
+    _optimizer_step(resumed, resume_trainer, resumed_model)
+    assert resumed.updates == state["updates"] + 1
+
+
 def test_exception_during_validation_puts_the_live_weights_back() -> None:
     """Lightning skips on_validation_epoch_end when a validation batch raises (an
     out-of-memory error, a failing metric node). The gRPC service keeps the pipeline
