@@ -296,8 +296,9 @@ class EMAWeightAveragingCallback(Callback):
                 if self.decay_warmup_tau > 0
                 else self.decay
             )
+            # average * d + live * (1 - d), in place: no temporaries per tensor.
             for name, value in self.averaged.items():
-                value.copy_(value * d + live[name].detach() * (1.0 - d))
+                value.lerp_(live[name].detach(), 1.0 - d)
         self.updates += 1
 
     def _swap_in(self, pl_module: torch.nn.Module) -> None:
