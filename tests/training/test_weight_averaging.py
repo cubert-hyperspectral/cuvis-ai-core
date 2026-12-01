@@ -180,7 +180,7 @@ def test_update_starting_at_step_withholds_earlier_steps() -> None:
     assert callback.updates == 1
 
 
-# -- deferred epoch-end update (F2) ----------------------------------------------------
+# -- deferred epoch-end update ---------------------------------------------------------
 
 
 def test_epoch_end_only_marks_the_update_pending() -> None:
@@ -268,7 +268,7 @@ def test_a_second_epoch_end_before_the_next_start_does_not_double_mark() -> None
 
 
 def test_checkpoint_holds_the_validated_average_not_a_pending_one() -> None:
-    """F2: a checkpoint written at validation end (on_validation_epoch_end restores the
+    """A checkpoint written at validation end (on_validation_epoch_end restores the
     live weights) must not carry a since-updated average; the pending mark keeps the
     update out of the averaged tensors until the next epoch start consumes it."""
     model = _model()
@@ -385,6 +385,28 @@ def test_no_swap_before_the_first_update_or_with_live_evaluation() -> None:
     live = _floats(model)
     on_live.on_validation_epoch_start(trainer, model)
     assert all(torch.equal(_floats(model)[k], live[k]) for k in live)
+
+
+def test_live_evaluation_keeps_the_live_weights_in_test_and_on_failure() -> None:
+    """With evaluate_with: live there is no swap to undo: a test pass and a failed
+    validation both leave the live weights on the module."""
+    model = _model()
+    callback = EMAWeightAveragingCallback(
+        _config(decay=0.5, decay_warmup_tau=0.0, evaluate_with="live")
+    )
+    trainer = _start(callback, model)
+    _optimizer_step(callback, trainer, model)
+    _optimizer_step(callback, trainer, model)
+    live = _floats(model)
+
+    callback.on_test_epoch_start(trainer, model)
+    assert all(torch.equal(_floats(model)[k], live[k]) for k in live)
+    callback.on_test_epoch_end(trainer, model)
+
+    callback.on_validation_epoch_start(trainer, model)
+    callback.on_exception(trainer, model, RuntimeError("validation failed"))
+    assert all(torch.equal(_floats(model)[k], live[k]) for k in live)
+    assert callback._live_backup is None
 
 
 @pytest.mark.parametrize(
@@ -592,7 +614,10 @@ def test_resumed_state_is_applied_to_a_standalone_validation_run() -> None:
     )
 
 
-def test_resumed_pending_update_is_not_drained_by_a_standalone_validation_run() -> None:
+@pytest.mark.parametrize("stage", ["validate", "test"])
+def test_resumed_pending_update_is_not_drained_by_a_standalone_evaluation_run(
+    stage: str,
+) -> None:
     """A standalone validate()/test() must leave a resumed pending mark untouched; only
     fit's on_train_epoch_start or on_train_end may consume it."""
     from pytorch_lightning.trainer.states import TrainerFn
@@ -622,14 +647,31 @@ def test_resumed_pending_update_is_not_drained_by_a_standalone_validation_run() 
         )
     )
     resumed.load_state_dict(state)
-    validate_trainer = SimpleNamespace(
-        global_step=0, current_epoch=1, state=SimpleNamespace(fn=TrainerFn.VALIDATING)
+    if stage == "validate":
+        fn = TrainerFn.VALIDATING
+        hooks = (
+            resumed.on_validation_start,
+            resumed.on_validation_epoch_start,
+            resumed.on_validation_epoch_end,
+        )
+    else:
+        fn = TrainerFn.TESTING
+        hooks = (
+            resumed.on_test_start,
+            resumed.on_test_epoch_start,
+            resumed.on_test_epoch_end,
+        )
+    eval_trainer = SimpleNamespace(
+        global_step=0, current_epoch=1, state=SimpleNamespace(fn=fn)
     )
-    resumed.on_validation_start(validate_trainer, copy.deepcopy(model))
-    updates_after_validate_start = resumed.updates
-    resumed.on_validation_epoch_start(validate_trainer, model)
-    resumed.on_validation_epoch_end(validate_trainer, model)
-    assert resumed.updates == updates_after_validate_start
+    evaluated = copy.deepcopy(model)
+    start, epoch_start, epoch_end = hooks
+    start(eval_trainer, evaluated)
+    updates_after_start = resumed.updates
+    epoch_start(eval_trainer, evaluated)
+    epoch_end(eval_trainer, evaluated)
+    assert resumed.updates == updates_after_start
+    assert resumed._pending_epoch_update is True
 
 
 @needs_weight_averaging_schema
@@ -1065,3 +1107,79 @@ def test_each_epoch_checkpoint_holds_the_average_validation_scored(tmp_path) -> 
         assert float(state["averaged"][name]) == recorder.seen[int(saved["epoch"])], (
             path.name
         )
+
+
+@needs_weight_averaging_schema
+def test_validate_from_a_checkpoint_scores_its_saved_average(tmp_path) -> None:
+    """restore-trainrun's evaluation path: a fresh trainer runs
+    validate(ckpt_path=...) on a saved checkpoint. Lightning restores the callback
+    state without on_fit_start, so validation must still score the saved average,
+    the checkpoint's live weights must be back on the pipeline afterwards, and the
+    saved pending epoch update must stay pending."""
+    from cuvis_ai_core.training.config import (
+        CallbacksConfig,
+        ModelCheckpointConfig,
+        OptimizerConfig,
+        TrainingConfig,
+    )
+    from cuvis_ai_core.training.trainers import GradientTrainer
+    from cuvis_ai_schemas.training.callbacks import EMAWeightAveragingConfig
+
+    training_config = TrainingConfig(
+        seed=0,
+        max_epochs=3,
+        accelerator="cpu",
+        enable_progress_bar=False,
+        num_sanity_val_steps=0,
+        default_root_dir=str(tmp_path),
+        optimizer=OptimizerConfig(name="sgd", lr=0.3),
+        callbacks=CallbacksConfig(
+            ema_weight_averaging=EMAWeightAveragingConfig(
+                decay=0.5, update_starting_at_epoch=0
+            ),
+            checkpoint=ModelCheckpointConfig(
+                dirpath=str(tmp_path / "checkpoints"),
+                monitor="val_loss",
+                mode="min",
+                save_top_k=1,
+            ),
+        ),
+    )
+    pipeline = CuvisPipeline("ema_validate_from_checkpoint")
+    node, loss = _Mean(name="mean"), _Loss(name="loss")
+    pipeline.connect(node.outputs.out, loss.value)
+    fit_trainer = GradientTrainer(
+        pipeline=pipeline,
+        datamodule=_Data(),
+        loss_nodes=[loss],
+        training_config=training_config,
+    )
+    fit_trainer.fit()
+    best_path = fit_trainer.trainer.checkpoint_callback.best_model_path
+    best = torch.load(best_path, map_location="cpu", weights_only=True)
+    state = best["callbacks"][WEIGHT_AVERAGING_STATE_KEY]
+    name = next(k for k in state["averaged"] if k.endswith("weight"))
+    assert state["pending_epoch_update"] is True
+    assert float(state["averaged"][name]) != float(best["state_dict"][name])
+
+    second_pipeline = CuvisPipeline("ema_validate_from_checkpoint_2")
+    second_node, second_loss = _Mean(name="mean"), _Loss(name="loss")
+    second_pipeline.connect(second_node.outputs.out, second_loss.value)
+    recorder = _ValidationRecorder(second_node)
+    second_trainer = GradientTrainer(
+        pipeline=second_pipeline,
+        datamodule=_Data(),
+        loss_nodes=[second_loss],
+        training_config=training_config,
+        callbacks=[recorder],
+    )
+    second_trainer.validate(ckpt_path=str(best_path))
+
+    averaging_callback = next(
+        c
+        for c in second_trainer.trainer.callbacks
+        if isinstance(c, EMAWeightAveragingCallback)
+    )
+    assert list(recorder.seen.values()) == [float(state["averaged"][name])]
+    assert float(second_node.weight.detach()) == float(best["state_dict"][name])
+    assert averaging_callback._pending_epoch_update is True
