@@ -261,13 +261,12 @@ class GradientTrainer(pl.LightningModule):
 
     def _apply_checkpoint_average(
         self, checkpoint: Mapping[str, Any], path: str
-    ) -> bool:
+    ) -> None:
         """Put the weight average saved with ``checkpoint`` on the module, when it was evaluated.
 
         A checkpoint of a run with ``evaluate_with: averaged`` was chosen by the metrics
         of its weight average, so the average (not the live weights it also holds) is
-        what the post-fit steps calibrate, evaluate and save. Returns whether it was
-        applied.
+        what the post-fit steps calibrate, evaluate and save.
         """
         state = (checkpoint.get("callbacks") or {}).get(WEIGHT_AVERAGING_STATE_KEY)
         if not state:
@@ -285,12 +284,12 @@ class GradientTrainer(pl.LightningModule):
                     "checkpoint file has no weight-averaging state (ModelCheckpoint "
                     "with save_weights_only=True drops it); using its live weights."
                 )
-            return False
+            return
         if (
             state.get("evaluate_with") != "averaged"
             or int(state.get("updates", 0)) == 0
         ):
-            return False
+            return
         missing = copy_into(self, state.get("averaged") or {})
         if missing:
             logger.warning(
@@ -300,7 +299,6 @@ class GradientTrainer(pl.LightningModule):
         logger.info(
             f"Weight average of {path} applied ({state.get('updates')} updates)"
         )
-        return True
 
     def _build_trainer(self) -> pl.Trainer:
         """Construct a ``pl.Trainer`` from the stored training configuration.
