@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Nodes can train parts of their weights at their own learning rates. `Node.optimizer_param_groups(base_lr)` returns torch optimizer parameter groups (dicts with `params` and options such as `lr` or `weight_decay`); `GradientTrainer.configure_optimizers` builds the optimizer from them, keeps each group's options, uses only trainable parameters, keeps a parameter listed twice in its first group, and optimizes every trainable parameter no group lists at the configured rate, as one last group. The default returns `None`, and a pipeline whose nodes return no groups gets the same optimizer as before. This lets a fine-tuning recipe with a lower backbone rate or per-layer decay (RF-DETR's encoder rate and layer decay, a pretrained ViT backbone) run from a trainrun YAML, which builds its trainer without code.
 - The `dinomaly_bedding_all6` trained-pipeline row declares `license="Apache-2.0"` (was `"unspecified"`). The `cubert-gmbh/dinomaly-bedding-all6` repository carries an Apache-2.0 `LICENSE` and the `apache-2.0` tag since commit d700de54; the pinned revision stays 271c0601, since the pipeline files did not change.
 
 ## 0.20.4 - 2026-11-25
