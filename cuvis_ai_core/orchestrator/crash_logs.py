@@ -126,11 +126,16 @@ def _copy_child_logs(
         )
         copied = 0
         for log_file in files:
+            target = destination / log_file.name
             try:
-                shutil.copy2(log_file, destination / log_file.name)
+                shutil.copy2(log_file, target)
                 copied += 1
             except OSError as exc:
                 logger.warning(f"Could not preserve {log_file}: {exc}")
+                # copy2 copies the content before the timestamps: a failure in the
+                # second step still leaves the whole log, which is what matters.
+                if _same_size(log_file, target):
+                    copied += 1
         if not copied:
             # Nothing to keep, and the next attempt gets a folder of its own: an empty one
             # left here would count against the store and push real crashes out.
@@ -143,12 +148,25 @@ def _copy_child_logs(
             f"endpoint: {endpoint or 'unknown'}\n"
             f"preserved_at: {time.strftime('%Y-%m-%dT%H:%M:%S')}\n"
         )
-        (destination / _MARKER_NAME).write_text(marker, encoding="utf-8")
+        try:
+            (destination / _MARKER_NAME).write_text(marker, encoding="utf-8")
+        except OSError as exc:
+            # The logs are kept and recorded either way; an unrecorded folder would be
+            # copied again by every later attempt.
+            logger.warning(f"Could not write {_MARKER_NAME} in {destination}: {exc}")
         _prune_crash_dirs(destination.parent)
         return destination
     except Exception as exc:
         logger.warning(f"Could not preserve child logs for {session_id}: {exc}")
         return None
+
+
+def _same_size(source: Path, copy: Path) -> bool:
+    """Whether ``copy`` exists and is as long as ``source``."""
+    try:
+        return copy.is_file() and copy.stat().st_size == source.stat().st_size
+    except OSError:
+        return False
 
 
 def _new_crash_dir(root: Path, stamp: str, session_id: str) -> Path:

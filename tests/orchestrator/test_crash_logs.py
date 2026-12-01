@@ -358,6 +358,53 @@ def test_failed_copies_leave_no_folder_and_keep_the_stored_crashes(
     assert sorted(p.name for p in root.iterdir()) == sorted(kept)
 
 
+def test_a_copy_whose_metadata_step_fails_still_counts(monkeypatch, tmp_path):
+    """copy2 copies the content first and the timestamps after; a failure in the second
+    step leaves a complete log that must be kept, not removed as an empty attempt."""
+    monkeypatch.setenv("CUVIS_RUNTIME_CRASH_DIR", str(tmp_path / "crashes"))
+    stdout_log, stderr_log = _write_logs(tmp_path)
+
+    def _content_then_fail(src, dst, **kwargs):
+        shutil.copyfile(src, dst)
+        raise OSError("could not copy the timestamps")
+
+    monkeypatch.setattr(shutil, "copy2", _content_then_fail)
+    dest = preserve_child_logs(
+        (stdout_log, stderr_log), session_id="sess-meta", exit_code=9
+    )
+
+    assert dest is not None
+    assert (dest / stderr_log.name).read_text(encoding="utf-8") == (
+        "Fatal Python error: Aborted"
+    )
+
+
+def test_a_failed_marker_write_keeps_the_copy_and_is_not_retried(monkeypatch, tmp_path):
+    """The logs are what matters; a marker that cannot be written must not leave an
+    unrecorded folder that every later attempt duplicates."""
+    root = tmp_path / "crashes"
+    monkeypatch.setenv("CUVIS_RUNTIME_CRASH_DIR", str(root))
+    stdout_log, stderr_log = _write_logs(tmp_path)
+    real_write_text = Path.write_text
+
+    def _marker_fails(self, *args, **kwargs):
+        if self.name == crash_logs._MARKER_NAME:
+            raise OSError("disk full")
+        return real_write_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", _marker_fails)
+    first = preserve_child_logs(
+        (stdout_log, stderr_log), session_id="sess-marker", exit_code=9
+    )
+    again = preserve_child_logs(
+        (stdout_log, stderr_log), session_id="sess-marker", exit_code=9
+    )
+
+    assert first is not None and again == first
+    assert [p.name for p in root.iterdir()] == [first.name]
+    assert (first / stderr_log.name).exists()
+
+
 def test_a_crash_folder_name_is_given_up_after_the_cap(monkeypatch, tmp_path):
     """Every name of the second already taken: the store gives up instead of looping."""
     monkeypatch.setattr(crash_logs, "_MAX_SAME_SECOND_DIRS", 3)
