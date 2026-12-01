@@ -406,6 +406,37 @@ def test_train_end_leaves_the_evaluated_weights(
     assert all(torch.equal(_floats(model)[k], target[k]) for k in target)
 
 
+def test_test_pass_runs_on_the_average_and_restores_the_live_weights() -> None:
+    model = _model()
+    callback = EMAWeightAveragingCallback(_config(decay=0.5, decay_warmup_tau=0.0))
+    trainer = _start(callback, model)
+    _optimizer_step(callback, trainer, model)
+    _optimizer_step(callback, trainer, model)
+    live = _floats(model)
+    callback.on_test_epoch_start(trainer, model)
+    assert all(
+        torch.equal(_floats(model)[k], callback.averaged[k]) for k in callback.averaged
+    )
+    callback.on_test_epoch_end(trainer, model)
+    assert all(torch.equal(_floats(model)[k], live[k]) for k in live)
+    assert callback._live_backup is None
+
+
+def test_runtime_callbacks_add_no_averaging_for_a_schema_without_the_field() -> None:
+    """cuvis-ai-schemas releases before the field have no
+    CallbacksConfig.ema_weight_averaging. Core reads it through getattr, so such a
+    config builds the usual runtime callbacks and no averaging callback."""
+    config = SimpleNamespace(
+        release_cuda_cache_on_validation=False,
+        callbacks=SimpleNamespace(
+            checkpoint=None, early_stopping=[], learning_rate_monitor=None
+        ),
+    )
+    callbacks = build_runtime_callbacks(config)
+    assert not [c for c in callbacks if isinstance(c, EMAWeightAveragingCallback)]
+    assert any(isinstance(c, PostFitCallback) for c in callbacks)
+
+
 def test_checkpoint_state_round_trip_resumes_the_average() -> None:
     model = _model()
     callback = EMAWeightAveragingCallback(_config(decay=0.5, decay_warmup_tau=0.0))

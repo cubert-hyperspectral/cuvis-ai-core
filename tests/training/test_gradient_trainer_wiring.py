@@ -344,6 +344,38 @@ def test_load_best_checkpoint_warns_when_averaging_state_is_missing_from_the_fil
     )
 
 
+def test_load_best_checkpoint_without_averaging_stays_quiet(tmp_path):
+    """No averaging block (with or without the schemas field, which core reads
+    through getattr) and no averaging state: the best checkpoint's live weights
+    load and nothing about averaging is logged."""
+    from loguru import logger
+
+    trainer = _trainer(TrainingConfig())
+    path = tmp_path / "plain.ckpt"
+    torch.save(
+        {
+            "state_dict": {
+                key: torch.full_like(value, 2.0)
+                for key, value in trainer.state_dict().items()
+            },
+            "epoch": 1,
+        },
+        path,
+    )
+    trainer.trainer = SimpleNamespace(checkpoint_callback=_checkpoint_callback(path))
+
+    messages: list[str] = []
+    handle = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+    try:
+        restored = trainer.load_best_checkpoint()
+    finally:
+        logger.remove(handle)
+
+    assert restored.restored is True
+    assert _live_weight(trainer) == 2.0
+    assert messages == []
+
+
 def _checkpoint_with_average(
     trainer: GradientTrainer, path, *, evaluate_with: str, updates: int, extra=None
 ):
