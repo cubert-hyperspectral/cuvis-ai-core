@@ -174,6 +174,30 @@ def test_restore_from_a_file_object_matches_the_path_route(
     assert torch.equal(rebuilt_node.fitted_transform, node.fitted_transform)
 
 
+def test_a_failed_weights_write_keeps_the_previous_weights_beside_the_new_yaml(
+    mock_statistical_trainable_node, tmp_path, monkeypatch
+):
+    """Each file is replaced on its own: the yaml goes first, so it is new when the weights fail."""
+    pipeline, _ = _fitted_pipeline(mock_statistical_trainable_node)
+    config_path, weights = _save(pipeline, tmp_path)
+    old_yaml, old_weights = config_path.read_bytes(), weights.read_bytes()
+
+    def failing_save(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(torch, "save", failing_save)
+    pipeline.name = "renamed_before_the_failed_save"
+    with pytest.raises(OSError, match="disk full"):
+        pipeline.save_to_file(config_path)
+
+    assert weights.read_bytes() == old_weights
+    assert config_path.read_bytes() != old_yaml
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "pipeline.pt",
+        "pipeline.yaml",
+    ]
+
+
 def test_restore_from_a_missing_path_raises(mock_statistical_trainable_node, tmp_path):
     pipeline, _ = _fitted_pipeline(mock_statistical_trainable_node)
 
