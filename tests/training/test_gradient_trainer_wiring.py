@@ -26,10 +26,10 @@ from cuvis_ai_schemas.enums import ExecutionStage
 from cuvis_ai_schemas.pipeline import PortSpec
 from cuvis_ai_schemas.training import CalibrationConfig
 
-schemas_training = pytest.importorskip("cuvis_ai_schemas.training")
-needs_ema_schema = pytest.mark.skipif(
-    not hasattr(schemas_training, "EmaConfig"),
-    reason="needs a cuvis-ai-schemas with TrainingConfig.ema",
+schemas_training_callbacks = pytest.importorskip("cuvis_ai_schemas.training.callbacks")
+needs_weight_averaging_schema = pytest.mark.skipif(
+    not hasattr(schemas_training_callbacks, "EMAWeightAveragingConfig"),
+    reason="needs a cuvis-ai-schemas with CallbacksConfig.ema_weight_averaging",
 )
 
 
@@ -296,18 +296,30 @@ def test_load_best_checkpoint_refuses_a_foreign_state_dict(tmp_path):
     assert _live_weight(trainer) == 1.0
 
 
-@needs_ema_schema
-def test_load_best_checkpoint_warns_when_ema_state_is_missing_from_the_file(tmp_path):
+@needs_weight_averaging_schema
+def test_load_best_checkpoint_warns_when_averaging_state_is_missing_from_the_file(
+    tmp_path,
+):
     """save_weights_only=True drops Lightning's "callbacks" dict, so a checkpoint
-    from an evaluate: ema run can lack the EMA state load_best_checkpoint needs;
-    the live weights are used, and that has to be said, not left silent."""
+    from an evaluate_with: averaged run can lack the weight-averaging state
+    load_best_checkpoint needs; the live weights are used, and that has to be said,
+    not left silent."""
     from types import SimpleNamespace
 
     from loguru import logger
 
-    from cuvis_ai_schemas.training import EmaConfig
+    from cuvis_ai_schemas.training.callbacks import (
+        CallbacksConfig,
+        EMAWeightAveragingConfig,
+    )
 
-    trainer = _trainer(TrainingConfig(ema=EmaConfig(evaluate="ema")))
+    trainer = _trainer(
+        TrainingConfig(
+            callbacks=CallbacksConfig(
+                ema_weight_averaging=EMAWeightAveragingConfig(evaluate_with="averaged")
+            )
+        )
+    )
     state = {
         key: torch.full_like(value, 2.0) for key, value in trainer.state_dict().items()
     }
@@ -411,22 +423,28 @@ def test_fit_gives_the_runtime_post_fit_callback_the_trainrun_block():
     assert post_fit.calibration is block
 
 
-@needs_ema_schema
-def test_build_trainer_puts_the_ema_callback_before_an_explicit_post_fit_callback():
+@needs_weight_averaging_schema
+def test_build_trainer_puts_the_averaging_callback_before_an_explicit_post_fit_callback():
     """restore-trainrun and the gRPC service pass their own PostFitCallback in
-    self.callbacks; the runtime EmaCallback must still land before it, or the
-    post-fit restore/calibrate/evaluate is overwritten by the end-of-training
+    self.callbacks; the runtime EMAWeightAveragingCallback must still land before it,
+    or the post-fit restore/calibrate/evaluate is overwritten by the end-of-training
     average."""
-    from cuvis_ai_core.training.ema import EmaCallback
     from cuvis_ai_core.training.post_fit import PostFitCallback
-    from cuvis_ai_schemas.training import EmaConfig
+    from cuvis_ai_core.training.weight_averaging import EMAWeightAveragingCallback
+    from cuvis_ai_schemas.training.callbacks import (
+        CallbacksConfig,
+        EMAWeightAveragingConfig,
+    )
 
     own = PostFitCallback()
     trainer = GradientTrainer(
         pipeline=_pipeline(),
         datamodule=_MockDataModule(),
         loss_nodes=[],
-        training_config=TrainingConfig(max_epochs=1, ema=EmaConfig()),
+        training_config=TrainingConfig(
+            max_epochs=1,
+            callbacks=CallbacksConfig(ema_weight_averaging=EMAWeightAveragingConfig()),
+        ),
         callbacks=[own],
     )
     with patch("cuvis_ai_core.training.trainers.pl.Trainer") as mock_trainer_cls:
@@ -434,5 +452,5 @@ def test_build_trainer_puts_the_ema_callback_before_an_explicit_post_fit_callbac
         trainer.fit()
     callbacks = mock_trainer_cls.call_args.kwargs["callbacks"]
     kinds = [type(c) for c in callbacks]
-    assert EmaCallback in kinds
-    assert kinds.index(EmaCallback) < kinds.index(PostFitCallback)
+    assert EMAWeightAveragingCallback in kinds
+    assert kinds.index(EMAWeightAveragingCallback) < kinds.index(PostFitCallback)

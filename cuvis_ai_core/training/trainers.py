@@ -26,7 +26,11 @@ from cuvis_ai_core.training.evaluation import (
     frame_total,
 )
 from cuvis_ai_core.training.callbacks import build_runtime_callbacks
-from cuvis_ai_core.training.ema import EMA_STATE_KEY, EmaCallback, copy_into
+from cuvis_ai_core.training.weight_averaging import (
+    WEIGHT_AVERAGING_STATE_KEY,
+    EMAWeightAveragingCallback,
+    copy_into,
+)
 from cuvis_ai_core.training.post_fit import (
     CheckpointRestored,
     EmitFn,
@@ -200,8 +204,8 @@ class GradientTrainer(pl.LightningModule):
         not involved and the fitted flags this process set stay. A failure during the
         copy is fatal for the run: the pre-checks make it unreachable for a checkpoint
         this module wrote, and a half-loaded model must never be calibrated or saved.
-        When the run evaluated a weight average (``ema.evaluate == "ema"``), the average
-        saved with the checkpoint replaces the live weights after the copy.
+        When the run evaluated a weight average (``evaluate_with: averaged``), the
+        average saved with the checkpoint replaces the live weights after the copy.
         """
         # LightningModule.trainer raises when no trainer is attached; read the slot.
         trainer = getattr(self, "_trainer", None)
@@ -260,23 +264,34 @@ class GradientTrainer(pl.LightningModule):
     ) -> bool:
         """Put the weight average saved with ``checkpoint`` on the module, when it was evaluated.
 
-        A checkpoint of a run with ``ema.evaluate == "ema"`` was chosen by the metrics of
-        its weight average, so the average (not the live weights it also holds) is what
-        the post-fit steps calibrate, evaluate and save. Returns whether it was applied.
+        A checkpoint of a run with ``evaluate_with: averaged`` was chosen by the metrics
+        of its weight average, so the average (not the live weights it also holds) is
+        what the post-fit steps calibrate, evaluate and save. Returns whether it was
+        applied.
         """
-        state = (checkpoint.get("callbacks") or {}).get(EMA_STATE_KEY)
+        state = (checkpoint.get("callbacks") or {}).get(WEIGHT_AVERAGING_STATE_KEY)
         if not state:
-            ema = getattr(self.training_config, "ema", None)
-            if ema is not None and str(getattr(ema, "evaluate", "")) == "ema":
+            config_callbacks = getattr(self.training_config, "callbacks", None)
+            ema_weight_averaging = getattr(
+                config_callbacks, "ema_weight_averaging", None
+            )
+            if (
+                ema_weight_averaging is not None
+                and str(getattr(ema_weight_averaging, "evaluate_with", ""))
+                == "averaged"
+            ):
                 logger.warning(
                     f"{path} was chosen by its weight average's metrics, but the "
-                    "checkpoint file has no EMA state (ModelCheckpoint with "
-                    "save_weights_only=True drops it); using its live weights."
+                    "checkpoint file has no weight-averaging state (ModelCheckpoint "
+                    "with save_weights_only=True drops it); using its live weights."
                 )
             return False
-        if state.get("evaluate") != "ema" or int(state.get("updates", 0)) == 0:
+        if (
+            state.get("evaluate_with") != "averaged"
+            or int(state.get("updates", 0)) == 0
+        ):
             return False
-        missing = copy_into(self, state.get("shadow") or {})
+        missing = copy_into(self, state.get("averaged") or {})
         if missing:
             logger.warning(
                 f"The weight average in {path} names {len(missing)} tensors the model lacks "
@@ -319,14 +334,17 @@ class GradientTrainer(pl.LightningModule):
             )
             if type(callback) not in present
         )
-        # The merge above can append an EmaCallback after a caller-supplied
+        # The merge above can append an EMAWeightAveragingCallback after a caller-supplied
         # PostFitCallback (self.callbacks already had one, so its type was
         # "present" and build_runtime_callbacks' own PostFitCallback was
-        # skipped, but its EmaCallback was not). Move every EmaCallback ahead
-        # of the first PostFitCallback: its on_train_end has to run first, or
-        # the average overwrites the weights the post-fit step just restored.
-        ema_callbacks = [
-            callback for callback in callbacks if isinstance(callback, EmaCallback)
+        # skipped, but its EMAWeightAveragingCallback was not). Move every
+        # EMAWeightAveragingCallback ahead of the first PostFitCallback: its
+        # on_train_end has to run first, or the average overwrites the weights the
+        # post-fit step just restored.
+        averaging_callbacks = [
+            callback
+            for callback in callbacks
+            if isinstance(callback, EMAWeightAveragingCallback)
         ]
         post_fit_index = next(
             (
@@ -336,14 +354,18 @@ class GradientTrainer(pl.LightningModule):
             ),
             None,
         )
-        if ema_callbacks and post_fit_index is not None:
-            rest = [callback for callback in callbacks if callback not in ema_callbacks]
+        if averaging_callbacks and post_fit_index is not None:
+            rest = [
+                callback
+                for callback in callbacks
+                if callback not in averaging_callbacks
+            ]
             insert_at = next(
                 i
                 for i, callback in enumerate(rest)
                 if isinstance(callback, PostFitCallback)
             )
-            callbacks = rest[:insert_at] + ema_callbacks + rest[insert_at:]
+            callbacks = rest[:insert_at] + averaging_callbacks + rest[insert_at:]
         trainer_kwargs["callbacks"] = callbacks
 
         # Automatic checkpointing: enable whenever a checkpoint callback is
