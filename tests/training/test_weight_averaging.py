@@ -890,27 +890,41 @@ def test_a_fit_that_fails_in_validation_leaves_the_live_weights(tmp_path) -> Non
 
 
 @needs_weight_averaging_schema
-def test_last_epoch_and_early_stop_flush_before_post_fit_callback(tmp_path) -> None:
-    """The deferred epoch-end update must land before PostFitCallback.on_train_end
-    restores the best checkpoint, calibrates and evaluates, or the average it reads
-    is stale."""
+@pytest.mark.parametrize("early_stop", [False, True], ids=["last_epoch", "early_stop"])
+def test_last_epoch_and_early_stop_flush_before_post_fit_callback(
+    tmp_path, early_stop: bool
+) -> None:
+    """The epoch-end update of the last epoch has no next epoch start, whether
+    max_epochs or EarlyStopping ended the run; on_train_end applies it, so the module
+    the post-fit step reads carries the final average.
+
+    Epoch-end updates only: epoch 0's update lands at epoch 1's start, epoch 1's at
+    train end, so two updates in both cases. With mode "max" and patience 1 the stop
+    comes at epoch 1, whose validation scores the average (a copy of epoch 0's
+    weights) and so cannot improve on epoch 0."""
     from cuvis_ai_core.training.config import OptimizerConfig, TrainingConfig
     from cuvis_ai_core.training.trainers import GradientTrainer
     from cuvis_ai_schemas.training.callbacks import (
         CallbacksConfig,
+        EarlyStoppingConfig,
         EMAWeightAveragingConfig,
     )
 
     pipeline = CuvisPipeline("ema_flush")
     node, loss = _Mean(name="mean"), _Loss(name="loss")
     pipeline.connect(node.outputs.out, loss.value)
+    early_stopping = (
+        [EarlyStoppingConfig(monitor="val_loss", mode="max", patience=1)]
+        if early_stop
+        else []
+    )
     trainer = GradientTrainer(
         pipeline=pipeline,
         datamodule=_Data(),
         loss_nodes=[loss],
         training_config=TrainingConfig(
             seed=0,
-            max_epochs=2,
+            max_epochs=5 if early_stop else 2,
             accelerator="cpu",
             enable_progress_bar=False,
             num_sanity_val_steps=0,
@@ -921,7 +935,8 @@ def test_last_epoch_and_early_stop_flush_before_post_fit_callback(tmp_path) -> N
                     decay=0.5,
                     update_every_n_steps=0,
                     update_starting_at_epoch=0,
-                )
+                ),
+                early_stopping=early_stopping,
             ),
         ),
     )
@@ -931,5 +946,91 @@ def test_last_epoch_and_early_stop_flush_before_post_fit_callback(tmp_path) -> N
         for c in trainer.trainer.callbacks
         if isinstance(c, EMAWeightAveragingCallback)
     )
-    assert averaging_callback.updates > 0
-    assert averaging_callback._resumed_state is None
+    assert trainer.trainer.current_epoch == 2
+    assert trainer.trainer.should_stop is early_stop
+    assert averaging_callback.updates == 2
+    assert averaging_callback._pending_epoch_update is False
+    weight_name = next(k for k in averaging_callback.averaged if k.endswith("weight"))
+    assert torch.equal(
+        node.weight.detach().cpu(), averaging_callback.averaged[weight_name].cpu()
+    )
+
+
+class _ValidationRecorder(pl.Callback):
+    """Records the weight the module carries in each epoch's validation pass."""
+
+    def __init__(self, node: _Mean) -> None:
+        self.node = node
+        self.seen: dict[int, float] = {}
+
+    def on_validation_batch_start(
+        self, trainer, pl_module, batch, batch_idx, dataloader_idx=0
+    ):
+        if batch_idx == 0 and not trainer.sanity_checking:
+            self.seen[int(trainer.current_epoch)] = float(self.node.weight.detach())
+
+
+@needs_weight_averaging_schema
+def test_each_epoch_checkpoint_holds_the_average_validation_scored(tmp_path) -> None:
+    """Lightning's own hook order: validation runs inside the training epoch, then
+    on_train_epoch_end, then ModelCheckpoint's epoch-end save (checkpoint callbacks
+    run last). With the epoch-end update deferred, every checkpoint holds the average
+    its validation pass scored, with the update still pending."""
+    from cuvis_ai_core.training.config import (
+        CallbacksConfig,
+        ModelCheckpointConfig,
+        OptimizerConfig,
+        TrainingConfig,
+    )
+    from cuvis_ai_core.training.trainers import GradientTrainer
+    from cuvis_ai_schemas.training.callbacks import (
+        EMAWeightAveragingConfig,
+        create_callbacks_from_config,
+    )
+
+    pipeline = CuvisPipeline("ema_epoch_checkpoints")
+    node, loss = _Mean(name="mean"), _Loss(name="loss")
+    pipeline.connect(node.outputs.out, loss.value)
+    recorder = _ValidationRecorder(node)
+    training_config = TrainingConfig(
+        seed=0,
+        max_epochs=3,
+        accelerator="cpu",
+        enable_progress_bar=False,
+        num_sanity_val_steps=0,
+        default_root_dir=str(tmp_path),
+        optimizer=OptimizerConfig(name="sgd", lr=0.3),
+        callbacks=CallbacksConfig(
+            ema_weight_averaging=EMAWeightAveragingConfig(
+                decay=0.5, update_starting_at_epoch=0
+            ),
+            checkpoint=ModelCheckpointConfig(
+                dirpath=str(tmp_path / "checkpoints"),
+                monitor="val_loss",
+                mode="min",
+                save_top_k=-1,
+                filename="epoch{epoch}",
+            ),
+        ),
+    )
+    # Explicit callbacks replace the config-built ones, so the config's
+    # ModelCheckpoint goes in next to the recorder.
+    trainer = GradientTrainer(
+        pipeline=pipeline,
+        datamodule=_Data(),
+        loss_nodes=[loss],
+        training_config=training_config,
+        callbacks=[*create_callbacks_from_config(training_config.callbacks), recorder],
+    )
+    trainer.fit()
+
+    checkpoints = sorted((tmp_path / "checkpoints").glob("*.ckpt"))
+    assert len(checkpoints) == 3
+    for path in checkpoints:
+        saved = torch.load(path, map_location="cpu", weights_only=True)
+        state = saved["callbacks"][WEIGHT_AVERAGING_STATE_KEY]
+        name = next(k for k in state["averaged"] if k.endswith("weight"))
+        assert state["pending_epoch_update"] is True, path.name
+        assert float(state["averaged"][name]) == recorder.seen[int(saved["epoch"])], (
+            path.name
+        )

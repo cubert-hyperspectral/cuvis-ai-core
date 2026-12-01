@@ -6,6 +6,7 @@ auto-enable when callbacks are passed explicitly. All are construction- or
 mock-level so they run in the ``not slow and not gpu`` gate.
 """
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytorch_lightning as pl
@@ -340,6 +341,120 @@ def test_load_best_checkpoint_warns_when_averaging_state_is_missing_from_the_fil
         len(messages) == 1
         and "live weights" in messages[0]
         and path.name in messages[0]
+    )
+
+
+def _checkpoint_with_average(
+    trainer: GradientTrainer, path, *, evaluate_with: str, updates: int, extra=None
+):
+    """Write a checkpoint whose live weights are 2.0 and whose saved average is 9.0."""
+    from cuvis_ai_core.training.weight_averaging import (
+        WEIGHT_AVERAGING_STATE_KEY,
+        tensors_to_average,
+    )
+
+    averaged = {
+        name: torch.full_like(value, 9.0)
+        for name, value in tensors_to_average(trainer).items()
+    }
+    averaged.update(extra or {})
+    torch.save(
+        {
+            "state_dict": {
+                key: torch.full_like(value, 2.0)
+                for key, value in trainer.state_dict().items()
+            },
+            "epoch": 1,
+            "callbacks": {
+                WEIGHT_AVERAGING_STATE_KEY: {
+                    "averaged": averaged,
+                    "updates": updates,
+                    "last_step": updates,
+                    "evaluate_with": evaluate_with,
+                    "pending_epoch_update": False,
+                }
+            },
+        },
+        path,
+    )
+
+
+@needs_weight_averaging_schema
+@pytest.mark.parametrize(
+    ("evaluate_with", "updates", "expected"),
+    [("averaged", 3, 9.0), ("live", 3, 2.0), ("averaged", 0, 2.0)],
+    ids=["evaluated_average", "evaluated_live", "never_updated"],
+)
+def test_load_best_checkpoint_applies_the_saved_average_only_when_it_was_evaluated(
+    tmp_path, evaluate_with: str, updates: int, expected: float
+):
+    """The best checkpoint was chosen by its average's metrics only under
+    evaluate_with: averaged with at least one update; otherwise its live weights
+    stay on the pipeline."""
+    from cuvis_ai_schemas.training.callbacks import (
+        CallbacksConfig,
+        EMAWeightAveragingConfig,
+    )
+
+    trainer = _trainer(
+        TrainingConfig(
+            callbacks=CallbacksConfig(
+                ema_weight_averaging=EMAWeightAveragingConfig(
+                    evaluate_with=evaluate_with
+                )
+            )
+        )
+    )
+    path = tmp_path / "best.ckpt"
+    _checkpoint_with_average(
+        trainer, path, evaluate_with=evaluate_with, updates=updates
+    )
+    trainer.trainer = SimpleNamespace(checkpoint_callback=_checkpoint_callback(path))
+
+    restored = trainer.load_best_checkpoint()
+
+    assert restored.restored is True
+    assert _live_weight(trainer) == expected
+
+
+@needs_weight_averaging_schema
+def test_load_best_checkpoint_warns_when_the_saved_average_names_a_missing_tensor(
+    tmp_path,
+):
+    """A pipeline that changed since the checkpoint was written: the matching
+    averaged tensors are applied, the extra name is reported."""
+    from loguru import logger
+
+    from cuvis_ai_schemas.training.callbacks import (
+        CallbacksConfig,
+        EMAWeightAveragingConfig,
+    )
+
+    trainer = _trainer(
+        TrainingConfig(
+            callbacks=CallbacksConfig(ema_weight_averaging=EMAWeightAveragingConfig())
+        )
+    )
+    path = tmp_path / "best.ckpt"
+    _checkpoint_with_average(
+        trainer,
+        path,
+        evaluate_with="averaged",
+        updates=3,
+        extra={"ghost_param": torch.zeros(1)},
+    )
+    trainer.trainer = SimpleNamespace(checkpoint_callback=_checkpoint_callback(path))
+
+    messages: list[str] = []
+    handle = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+    try:
+        trainer.load_best_checkpoint()
+    finally:
+        logger.remove(handle)
+
+    assert _live_weight(trainer) == 9.0
+    assert (
+        len(messages) == 1 and "ghost_param" in messages[0] and path.name in messages[0]
     )
 
 
