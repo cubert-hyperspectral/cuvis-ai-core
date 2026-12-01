@@ -461,6 +461,25 @@ def test_resume_warns_when_the_module_lacks_an_averaged_tensor() -> None:
     assert len(messages) == 1 and "ghost_param" in messages[0]
 
 
+def test_exception_during_validation_puts_the_live_weights_back() -> None:
+    """Lightning skips on_validation_epoch_end when a validation batch raises (an
+    out-of-memory error, a failing metric node). The gRPC service keeps the pipeline
+    for the session's next calls, so on_exception has to undo the swap."""
+    model = _model()
+    callback = EMAWeightAveragingCallback(_config(decay=0.5, decay_warmup_tau=0.0))
+    trainer = _start(callback, model)
+    _optimizer_step(callback, trainer, model)
+    _optimizer_step(callback, trainer, model)
+    live = _floats(model)
+    callback.on_validation_epoch_start(trainer, model)
+    assert not all(torch.equal(_floats(model)[k], live[k]) for k in live)
+
+    callback.on_exception(trainer, model, RuntimeError("CUDA out of memory"))
+
+    assert all(torch.equal(_floats(model)[k], live[k]) for k in live)
+    assert callback._live_backup is None
+
+
 def test_resumed_state_is_applied_to_a_standalone_validation_run() -> None:
     """restore-trainrun --checkpoint-path runs trainer.validate/test(ckpt_path=...),
     which never calls on_fit_start; the resumed average has to reach the module
@@ -769,6 +788,73 @@ def test_standalone_validate_and_test_use_the_saved_average(tmp_path) -> None:
     assert math.isclose(float(second_node.weight), saved_average, abs_tol=1e-6)
     averaging_callback.on_validation_epoch_end(validate_trainer, second_trainer)
     assert float(second_node.weight) == live_before
+
+
+class _FailSecondValidation(pl.Callback):
+    """Records the live weight at the end of every training batch and raises in the
+    second epoch's validation, after the average has moved away from the live weights."""
+
+    def __init__(self, node: _Mean) -> None:
+        self.node = node
+        self.live_before_validation: float | None = None
+
+    def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
+        self.live_before_validation = float(self.node.weight.detach())
+
+    def on_validation_batch_start(
+        self, trainer, pl_module, batch, batch_idx, dataloader_idx=0
+    ):
+        if trainer.current_epoch == 1:
+            raise RuntimeError("validation failed")
+
+
+@needs_weight_averaging_schema
+def test_a_fit_that_fails_in_validation_leaves_the_live_weights(tmp_path) -> None:
+    """A real fit whose validation raises: the pipeline the caller keeps (a gRPC
+    session's, until CloseSession) must hold the live weights, not the average."""
+    from cuvis_ai_core.training.config import OptimizerConfig, TrainingConfig
+    from cuvis_ai_core.training.trainers import GradientTrainer
+    from cuvis_ai_schemas.training.callbacks import (
+        CallbacksConfig,
+        EMAWeightAveragingConfig,
+    )
+
+    pipeline = CuvisPipeline("ema_failure")
+    node, loss = _Mean(name="mean"), _Loss(name="loss")
+    pipeline.connect(node.outputs.out, loss.value)
+    failing = _FailSecondValidation(node)
+    trainer = GradientTrainer(
+        pipeline=pipeline,
+        datamodule=_Data(),
+        loss_nodes=[loss],
+        training_config=TrainingConfig(
+            seed=0,
+            max_epochs=3,
+            accelerator="cpu",
+            enable_progress_bar=False,
+            num_sanity_val_steps=0,
+            default_root_dir=str(tmp_path),
+            optimizer=OptimizerConfig(name="sgd", lr=0.3),
+            callbacks=CallbacksConfig(
+                ema_weight_averaging=EMAWeightAveragingConfig(decay=0.5)
+            ),
+        ),
+        callbacks=[failing],
+    )
+    with pytest.raises(RuntimeError, match="validation failed"):
+        trainer.fit()
+    averaging_callback = next(
+        c
+        for c in trainer.trainer.callbacks
+        if isinstance(c, EMAWeightAveragingCallback)
+    )
+    weight_name = next(k for k in averaging_callback.averaged if k.endswith("weight"))
+    average = float(averaging_callback.averaged[weight_name])
+    assert failing.live_before_validation is not None
+    assert not math.isclose(average, failing.live_before_validation, abs_tol=1e-6)
+    assert math.isclose(
+        float(node.weight.detach()), failing.live_before_validation, abs_tol=1e-7
+    )
 
 
 @needs_weight_averaging_schema

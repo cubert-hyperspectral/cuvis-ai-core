@@ -252,6 +252,17 @@ class EMAWeightAveragingCallback(Callback):
         if self.evaluate_with == "averaged" and self.updates > 0:
             copy_into(pl_module, self.averaged)
 
+    def on_exception(
+        self, trainer: Trainer, pl_module: LightningModule, exception: BaseException
+    ) -> None:
+        """Put the live weights back when a run fails during validation or test.
+
+        Lightning skips ``on_validation_epoch_end`` and ``on_test_epoch_end`` when a
+        batch raises, so the average would otherwise stay on the module, and a gRPC
+        session keeps that module for its next calls.
+        """
+        self._swap_out(pl_module)
+
     # -- averaging ------------------------------------------------------------------
     @torch.no_grad()
     def update(self, pl_module: torch.nn.Module) -> None:
