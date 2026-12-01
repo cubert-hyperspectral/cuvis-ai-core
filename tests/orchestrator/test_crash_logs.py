@@ -104,7 +104,7 @@ def test_preserve_child_logs_survives_unreadable_file(monkeypatch, tmp_path):
     def _locked(src, dst, **kwargs):
         raise OSError("file is locked")
 
-    monkeypatch.setattr(shutil, "copy2", _locked)
+    monkeypatch.setattr(shutil, "copyfile", _locked)
     # Every copy fails (the Windows lock hazard) -> None, but no raise.
     assert (
         preserve_child_logs((stdout_log, stderr_log), session_id="s", exit_code=9)
@@ -346,7 +346,7 @@ def test_failed_copies_leave_no_folder_and_keep_the_stored_crashes(
     def _locked(src, dst, **kwargs):
         raise OSError("file is locked")
 
-    monkeypatch.setattr(shutil, "copy2", _locked)
+    monkeypatch.setattr(shutil, "copyfile", _locked)
     for _ in range(3):
         assert (
             preserve_child_logs(
@@ -358,17 +358,16 @@ def test_failed_copies_leave_no_folder_and_keep_the_stored_crashes(
     assert sorted(p.name for p in root.iterdir()) == sorted(kept)
 
 
-def test_a_copy_whose_metadata_step_fails_still_counts(monkeypatch, tmp_path):
-    """copy2 copies the content first and the timestamps after; a failure in the second
-    step leaves a complete log that must be kept, not removed as an empty attempt."""
+def test_a_copy_whose_timestamps_fail_still_counts(monkeypatch, tmp_path):
+    """The content is copied on its own; a failure to copy the timestamps afterwards
+    leaves a complete log that is kept and marked complete."""
     monkeypatch.setenv("CUVIS_RUNTIME_CRASH_DIR", str(tmp_path / "crashes"))
     stdout_log, stderr_log = _write_logs(tmp_path)
 
-    def _content_then_fail(src, dst, **kwargs):
-        shutil.copyfile(src, dst)
+    def _no_timestamps(src, dst, **kwargs):
         raise OSError("could not copy the timestamps")
 
-    monkeypatch.setattr(shutil, "copy2", _content_then_fail)
+    monkeypatch.setattr(shutil, "copystat", _no_timestamps)
     dest = preserve_child_logs(
         (stdout_log, stderr_log), session_id="sess-meta", exit_code=9
     )
@@ -376,6 +375,31 @@ def test_a_copy_whose_metadata_step_fails_still_counts(monkeypatch, tmp_path):
     assert dest is not None
     assert (dest / stderr_log.name).read_text(encoding="utf-8") == (
         "Fatal Python error: Aborted"
+    )
+    assert "copy: complete" in (dest / crash_logs._MARKER_NAME).read_text(
+        encoding="utf-8"
+    )
+
+
+def test_a_copy_cut_off_midway_is_kept_and_marked_incomplete(monkeypatch, tmp_path):
+    """A copy that wrote part of a log before failing (a full disk) is the only evidence
+    left once the session's tree is deleted: keep it, say it is incomplete."""
+    monkeypatch.setenv("CUVIS_RUNTIME_CRASH_DIR", str(tmp_path / "crashes"))
+    stdout_log, stderr_log = _write_logs(tmp_path)
+
+    def _cut_off(src, dst, **kwargs):
+        Path(dst).write_bytes(Path(src).read_bytes()[:5])
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(shutil, "copyfile", _cut_off)
+    dest = preserve_child_logs(
+        (stdout_log, stderr_log), session_id="sess-cut", exit_code=9
+    )
+
+    assert dest is not None
+    assert (dest / stderr_log.name).read_text(encoding="utf-8") == "Fatal"
+    assert "copy: incomplete" in (dest / crash_logs._MARKER_NAME).read_text(
+        encoding="utf-8"
     )
 
 
@@ -425,7 +449,7 @@ def test_a_failed_preservation_is_not_remembered(monkeypatch, tmp_path):
     def _locked(src, dst, **kwargs):
         raise OSError("file is locked")
 
-    monkeypatch.setattr(shutil, "copy2", _locked)
+    monkeypatch.setattr(shutil, "copyfile", _locked)
     assert (
         preserve_child_logs(
             (stdout_log, stderr_log), session_id="sess-retry", exit_code=9

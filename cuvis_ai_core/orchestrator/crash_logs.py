@@ -124,19 +124,26 @@ def _copy_child_logs(
         destination = _new_crash_dir(
             crash_dir_root(), time.strftime("%Y%m%d-%H%M%S"), session_id
         )
-        copied = 0
+        # Content and timestamps are copied in two steps (copy2 may do both in one native
+        # call that fails halfway): a complete content copy counts, failed timestamps
+        # do not matter, and a copy cut off midway is kept as the only evidence left.
+        complete = 0
+        partial = 0
         for log_file in files:
             target = destination / log_file.name
             try:
-                shutil.copy2(log_file, target)
-                copied += 1
+                shutil.copyfile(log_file, target)
             except OSError as exc:
                 logger.warning(f"Could not preserve {log_file}: {exc}")
-                # copy2 copies the content before the timestamps: a failure in the
-                # second step still leaves the whole log, which is what matters.
-                if _same_size(log_file, target):
-                    copied += 1
-        if not copied:
+                if _has_content(target):
+                    partial += 1
+                continue
+            complete += 1
+            try:
+                shutil.copystat(log_file, target)
+            except OSError:
+                pass
+        if not complete and not partial:
             # Nothing to keep, and the next attempt gets a folder of its own: an empty one
             # left here would count against the store and push real crashes out.
             shutil.rmtree(destination, ignore_errors=True)
@@ -147,6 +154,8 @@ def _copy_child_logs(
             f"exit_code: {code_text}\n"
             f"endpoint: {endpoint or 'unknown'}\n"
             f"preserved_at: {time.strftime('%Y-%m-%dT%H:%M:%S')}\n"
+            f"copy: {'complete' if complete == len(files) else 'incomplete'}"
+            f" ({complete} of {len(files)} files whole)\n"
         )
         try:
             (destination / _MARKER_NAME).write_text(marker, encoding="utf-8")
@@ -161,10 +170,10 @@ def _copy_child_logs(
         return None
 
 
-def _same_size(source: Path, copy: Path) -> bool:
-    """Whether ``copy`` exists and is as long as ``source``."""
+def _has_content(copy: Path) -> bool:
+    """Whether a failed copy left a file with at least one byte in it."""
     try:
-        return copy.is_file() and copy.stat().st_size == source.stat().st_size
+        return copy.is_file() and copy.stat().st_size > 0
     except OSError:
         return False
 
