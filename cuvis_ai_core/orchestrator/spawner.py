@@ -584,7 +584,12 @@ class LocalChildRuntimeSpawner(ChildRuntimeSpawner):
                     f"(returncode={process.returncode}). stderr:\n{stderr}"
                 )
             if endpoint_file.exists():
-                text = endpoint_file.read_text(encoding="utf-8").strip()
+                try:
+                    text = endpoint_file.read_text(encoding="utf-8").strip()
+                except PermissionError:
+                    # Windows refuses the open in the instant the child moves the file
+                    # into place (a sharing violation); the next poll reads it.
+                    text = ""
                 if text:
                     logger.info(
                         "Child runtime reported its endpoint after "

@@ -270,6 +270,39 @@ def test_preserve_child_logs_separates_the_children_of_one_session(
     assert (two / stderr_log.name).exists()
 
 
+def test_two_children_that_crash_in_the_same_second_keep_their_own_logs(
+    monkeypatch, tmp_path
+):
+    """The folder name carries the time to the second; a second child in that second
+    must not land in the first child's folder and overwrite its logs."""
+    monkeypatch.setenv("CUVIS_RUNTIME_CRASH_DIR", str(tmp_path / "crashes"))
+    monkeypatch.setattr(
+        "cuvis_ai_core.orchestrator.crash_logs.time.strftime",
+        lambda fmt: "20260922-200000",
+    )
+    first_logs = tmp_path / "first"
+    second_logs = tmp_path / "second"
+    first_logs.mkdir()
+    second_logs.mkdir()
+    one_stdout, one_stderr = _write_logs(first_logs)
+    two_stdout, two_stderr = _write_logs(second_logs)
+    two_stderr.write_text("CUDA out of memory", encoding="utf-8")
+
+    one = preserve_child_logs(
+        (one_stdout, one_stderr), session_id="s", exit_code=1, endpoint="127.0.0.1:1"
+    )
+    two = preserve_child_logs(
+        (two_stdout, two_stderr), session_id="s", exit_code=1, endpoint="127.0.0.1:2"
+    )
+
+    assert one is not None and two is not None
+    assert one != two
+    assert (one / one_stderr.name).read_text(encoding="utf-8") == (
+        "Fatal Python error: Aborted"
+    )
+    assert (two / two_stderr.name).read_text(encoding="utf-8") == "CUDA out of memory"
+
+
 def test_preserve_child_logs_two_threads_produce_one_directory(monkeypatch, tmp_path):
     """close_session and the failing RPC can race; the lock leaves one folder."""
     monkeypatch.setenv("CUVIS_RUNTIME_CRASH_DIR", str(tmp_path / "crashes"))

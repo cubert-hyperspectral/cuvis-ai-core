@@ -339,7 +339,8 @@ external kill) fails the in-flight `Train` / `Inference` / pipeline RPC with `IN
 raw transport error. The dead handle stays attached to the session; re-issue `LoadPipeline` or
 `RestoreTrainRun` to spawn a fresh child, or close the session. On session close, a child that
 exited on its own with a nonzero code has its `child.stdout.log` / `child.stderr.log` preserved
-under `<cache root>/.crash_logs/<timestamp>-<session-id>/` (override the location with
+under `<cache root>/.crash_logs/<timestamp>-<session-id>/` (`<timestamp>-2-<session-id>/` and so on
+for another child of the session that died in the same second; override the location with
 `CUVIS_RUNTIME_CRASH_DIR`; the store keeps the newest five crashes) together with a
 `crash_info.txt` naming the exit code — the session's scratch tree itself is still deleted.
 

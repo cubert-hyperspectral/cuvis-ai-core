@@ -428,8 +428,12 @@ def test_close_session_reuses_a_directory_the_failing_rpc_already_made(
     monkeypatch.setenv("CUVIS_RUNTIME_CRASH_DIR", str(crash_root))
     manager, sid = _session_with_child(tmp_path, returncode=3, terminate_result=3)
     child = manager.get_session(sid).child_handle
+    # The failing RPC preserves under the child's endpoint, as the bridge does.
     first = preserve_child_logs(
-        (child.stdout_log, child.stderr_log), session_id=sid, exit_code=3
+        (child.stdout_log, child.stderr_log),
+        session_id=sid,
+        exit_code=3,
+        endpoint=child.endpoint,
     )
 
     manager.close_session(sid)

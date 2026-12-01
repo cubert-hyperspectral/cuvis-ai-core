@@ -239,6 +239,44 @@ def test_spawn_endpoint_polling_surfaces_child_death(
         )
 
 
+class _LiveProcess:
+    """A process stand-in that stays alive while the endpoint is polled."""
+
+    returncode = None
+
+    def poll(self):
+        return None
+
+
+def test_endpoint_poll_retries_a_read_refused_while_the_child_renames_the_file(
+    tmp_path: Path, monkeypatch
+):
+    """On Windows, opening the endpoint file in the instant the child moves it into place
+    fails with a sharing violation (PermissionError); that is "not yet", not a failed spawn."""
+    endpoint_file = tmp_path / "endpoint.txt"
+    endpoint_file.write_text("127.0.0.1:50999", encoding="utf-8")
+    real_read_text = Path.read_text
+    refusals = []
+
+    def read_text_refused_once(self, *args, **kwargs):
+        if self == endpoint_file and not refusals:
+            refusals.append(self)
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text_refused_once)
+    monkeypatch.setattr(
+        "cuvis_ai_core.orchestrator.spawner._ENDPOINT_POLL_INTERVAL_SECONDS", 0.0
+    )
+
+    endpoint = LocalChildRuntimeSpawner()._wait_for_endpoint(
+        endpoint_file, _LiveProcess()
+    )
+
+    assert endpoint == "127.0.0.1:50999"
+    assert refusals == [endpoint_file]
+
+
 # ---------------------------------------------------------------------------
 # _timeout_from_env
 # ---------------------------------------------------------------------------

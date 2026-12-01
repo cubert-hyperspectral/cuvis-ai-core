@@ -119,10 +119,9 @@ def _copy_child_logs(
         files = [p for p in candidates if p.exists()]
         if not files:
             return None
-        destination = (
-            crash_dir_root() / f"{time.strftime('%Y%m%d-%H%M%S')}-{session_id}"
+        destination = _new_crash_dir(
+            crash_dir_root(), time.strftime("%Y%m%d-%H%M%S"), session_id
         )
-        destination.mkdir(parents=True, exist_ok=True)
         copied = 0
         for log_file in files:
             try:
@@ -143,6 +142,25 @@ def _copy_child_logs(
     except Exception as exc:
         logger.warning(f"Could not preserve child logs for {session_id}: {exc}")
         return None
+
+
+def _new_crash_dir(root: Path, stamp: str, session_id: str) -> Path:
+    """Create ``<stamp>-<session_id>``, or ``<stamp>-<n>-<session_id>`` when that exists.
+
+    The name is precise to the second, and two children of one session can die in the
+    same second; each gets a folder of its own instead of overwriting the other's logs.
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    name = f"{stamp}-{session_id}"
+    attempt = 1
+    while True:
+        destination = root / name
+        try:
+            destination.mkdir()
+            return destination
+        except FileExistsError:
+            attempt += 1
+            name = f"{stamp}-{attempt}-{session_id}"
 
 
 def _prune_crash_dirs(root: Path) -> None:
