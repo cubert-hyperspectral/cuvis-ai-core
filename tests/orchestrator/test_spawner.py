@@ -277,6 +277,37 @@ def test_endpoint_poll_retries_a_read_refused_while_the_child_renames_the_file(
     assert refusals == [endpoint_file]
 
 
+def test_endpoint_poll_names_a_read_that_stays_refused_when_it_times_out(
+    tmp_path: Path, monkeypatch
+):
+    """A refusal that never clears is a permissions problem, not a slow runtime: the
+    timeout says so instead of reporting only that nothing was written."""
+    endpoint_file = tmp_path / "endpoint.txt"
+    endpoint_file.write_text("127.0.0.1:50999", encoding="utf-8")
+    real_read_text = Path.read_text
+
+    def read_text_always_refused(self, *args, **kwargs):
+        if self == endpoint_file:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text_always_refused)
+    monkeypatch.setattr(
+        "cuvis_ai_core.orchestrator.spawner._ENDPOINT_POLL_TIMEOUT_SECONDS", 0.2
+    )
+    monkeypatch.setattr(
+        "cuvis_ai_core.orchestrator.spawner._ENDPOINT_POLL_INTERVAL_SECONDS", 0.01
+    )
+    monkeypatch.delenv("CUVIS_RUNTIME_ENDPOINT_TIMEOUT_SECONDS", raising=False)
+
+    class _Terminable(_LiveProcess):
+        def terminate(self):
+            pass
+
+    with pytest.raises(SpawnError, match="refused.*Permission denied"):
+        LocalChildRuntimeSpawner()._wait_for_endpoint(endpoint_file, _Terminable())
+
+
 # ---------------------------------------------------------------------------
 # _timeout_from_env
 # ---------------------------------------------------------------------------

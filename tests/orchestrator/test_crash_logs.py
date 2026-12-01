@@ -327,6 +327,49 @@ def test_preserve_child_logs_two_threads_produce_one_directory(monkeypatch, tmp_
     assert len(list((tmp_path / "crashes").iterdir())) == 1
 
 
+def test_failed_copies_leave_no_folder_and_keep_the_stored_crashes(
+    monkeypatch, tmp_path
+):
+    """A copy that fails every file is retried by the next RPC; each failed attempt must
+    not leave an empty folder that pushes real crash logs out of the bounded store."""
+    root = tmp_path / "crashes"
+    monkeypatch.setenv("CUVIS_RUNTIME_CRASH_DIR", str(root))
+    root.mkdir()
+    kept = []
+    for i in range(crash_logs._MAX_CRASH_DIRS):
+        entry = root / f"20260801-00000{i}-older"
+        entry.mkdir()
+        os.utime(entry, (1_000_000 + i, 1_000_000 + i))
+        kept.append(entry.name)
+    stdout_log, stderr_log = _write_logs(tmp_path)
+
+    def _locked(src, dst, **kwargs):
+        raise OSError("file is locked")
+
+    monkeypatch.setattr(shutil, "copy2", _locked)
+    for _ in range(3):
+        assert (
+            preserve_child_logs(
+                (stdout_log, stderr_log), session_id="sess-locked", exit_code=9
+            )
+            is None
+        )
+
+    assert sorted(p.name for p in root.iterdir()) == sorted(kept)
+
+
+def test_a_crash_folder_name_is_given_up_after_the_cap(monkeypatch, tmp_path):
+    """Every name of the second already taken: the store gives up instead of looping."""
+    monkeypatch.setattr(crash_logs, "_MAX_SAME_SECOND_DIRS", 3)
+    root = tmp_path / "crashes"
+    root.mkdir()
+    for name in ("20260922-200000-s", "20260922-200000-2-s", "20260922-200000-3-s"):
+        (root / name).mkdir()
+
+    with pytest.raises(FileExistsError):
+        crash_logs._new_crash_dir(root, "20260922-200000", "s")
+
+
 def test_a_failed_preservation_is_not_remembered(monkeypatch, tmp_path):
     """Nothing was preserved, so a later attempt must be allowed to try again."""
     monkeypatch.setenv("CUVIS_RUNTIME_CRASH_DIR", str(tmp_path / "crashes"))
