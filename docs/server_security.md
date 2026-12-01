@@ -23,10 +23,10 @@ All settings are environment variables of the server process.
 | `GRPC_ALLOW_INSECURE_REMOTE` | unset | `1` starts on a network address without a token or TLS, with a warning. |
 | `CUVIS_ALLOWED_ROOTS` | unset | Folders client paths must stay in, separated by `;` on Windows and `:` elsewhere. |
 | `CUVIS_PLUGINS_DIR` | unset | Folder of plugin manifests. When set, only these plugins can be registered. |
-| `GRPC_MAX_MSG_SIZE` | 300 MB | Largest message, in bytes, the server and its child runtimes accept. |
+| `GRPC_MAX_MSG_SIZE` | 300 MB | Largest message, in bytes, the server and its runtimes accept. |
 
 The server reads `CUVIS_GRPC_TOKEN` once at start and removes it from its environment, so the
-processes it starts later (uv, plugin builds, child runtimes) never see it.
+processes it starts later (uv, plugin builds, runtimes) never see it.
 
 ## Local use
 
@@ -60,6 +60,10 @@ stub = cuvis_ai_pb2_grpc.CuvisAIServiceStub(channel)
 
 `call_metadata(token)` returns the metadata list for a single call instead.
 
+A launcher that keeps its token to itself, as CuvisNEXT does, leaves other clients (a notebook,
+`cuvis-ai-ui`) without it. To call the server from those as well, start the server yourself with a
+token you choose and give the launcher and every client the same value.
+
 ### Allowed roots
 
 List the folders the launcher works in: its data, its models and its output. Keep them writable by
@@ -89,8 +93,9 @@ result to the folder, so the name has to be one plain name: letters, digits, `_.
 `{metric}` or `{metric:format}` placeholders whose format has no fill character and no `c`, `x`
 or `X` type (`c` turns a number into any character, and hex digits are letters that can spell a
 device name such as `COM1`). A name with a folder in it, such as `{epoch}/model`, is
-refused. Saved pipelines and trainruns are written to a staging file beside the target and moved
-into place, so a link put at the target after the check is replaced, not followed. The save writes
+refused. Saved pipelines and trainruns use a staged save: the server writes a staging file beside
+the target and moves it into place, so a link put at the target after the check is replaced, not
+followed. The save writes
 into the staging file it created and never opens it again by name, so its content never reaches
 another file. On POSIX the save checks just before the move that the staging name still names the
 file it wrote: a swap made before that check fails the save and leaves the target as it was. A swap
@@ -151,26 +156,27 @@ The health port reports that the process is up, not that the main port can serve
 of the main port is busy it still answers SERVING. A probe that has to know whether the main port
 can take a call calls `Check` there, with the token.
 
-## Child runtimes
+## Runtimes
 
-The server runs each pipeline in a child process that listens on its own loopback port. Every child
-gets a fresh token from the server and refuses calls without it, so another local process that finds
-the child's port cannot use it. Nothing needs to be configured for this. A child started by hand,
-without `CUVIS_RUNTIME_TOKEN`, checks nothing and logs a warning.
+The server runs each pipeline in a runtime, a process of its own that listens on its own loopback
+port. Every runtime gets a fresh runtime token from the server and refuses calls without it, so
+another local process that finds the runtime's port cannot use it. Nothing needs to be configured
+for this. A runtime started by hand, without `CUVIS_RUNTIME_TOKEN`, checks nothing and logs a
+warning.
 
 Gradient training through the server runs on one device. An unset or `auto` `devices` becomes `1`,
 and a training config that asks for more than one device (`devices` above 1, `-1`, or several
 indices such as `0,1`) answers `INVALID_ARGUMENT` before the fit starts: Lightning would start the
-child's command once more per extra device, and the run would die. Multi-GPU training through the
+runtime's command once more per extra device, and the run would die. Multi-GPU training through the
 server needs a worker mode the runtime does not have yet. A saved trainrun keeps the `devices` the
-client set. A copy of a child started with `LOCAL_RANK` set and not `0` has no token and exits
-without serving.
+client set. A copy of a runtime started with `LOCAL_RANK` set and not `0` has no runtime token and
+exits without serving.
 
-Both servers refuse a call without the token before they read its request, so a caller without
-the token cannot make either process receive or parse a message. A child accepts no larger message
-than the server does (`GRPC_MAX_MSG_SIZE`; `-1`, no limit, applies to both). A server started from
-Python with its own `max_msg_size` passes that value on to its children; one without a cap passes
-none, and its children use the default.
+The server and its runtimes refuse a call without their token before they read its request, so a
+caller without it cannot make either process receive or parse a message. A runtime accepts no larger
+message than the server does (`GRPC_MAX_MSG_SIZE`; `-1`, no limit, applies to both). A server
+started from Python with its own `max_msg_size` passes that value on to its runtimes; one without a
+cap passes none, and its runtimes use the default.
 
 ## Checkpoints
 
@@ -189,12 +195,11 @@ unpickled. Lightning checkpoints given to `GradientTrainer.validate` and `test` 
   names, and the splits file. The other data paths of a run (`data_dir`, a data module's
   parameters, the files a split lists) are not checked, network paths included.
 - There are no permissions per call: a token holder can call every RPC.
-- Links inside an allowed folder. A save checks its target and then writes it, and a read checks its
-  file and then opens it. A process that can write inside an allowed folder can still send the
-  server's writes or reads outside the roots through a link: by swapping a parent folder for one in
-  between, or by placing one where gradient training writes (a `lightning_logs` folder under
-  `default_root_dir`, a file in the checkpoint folder). Keep every
-  allowed folder writable by the server account only.
+- Links inside a root. A save checks its target and then writes it, and a read checks its file and
+  then opens it. A process that can write inside a root can still send the server's writes or reads
+  outside the roots through a link: by swapping a parent folder for one in between, or by placing
+  one where gradient training writes (a `lightning_logs` folder under `default_root_dir`, a file in
+  the checkpoint folder). Keep every root writable by the server account only.
 - On Windows a save gets the permissions its folder passes on, while it is written and after: a file
   that was given tighter permissions than its folder loses them when it is saved again. Keep files
   that need tighter permissions in a folder that has them.
