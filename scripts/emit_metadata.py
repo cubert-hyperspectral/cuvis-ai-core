@@ -49,6 +49,7 @@ import torch
 from loguru import logger
 from ruamel.yaml import YAML
 
+from cuvis_ai_core.utils.hparam_specs import doc_summary_for
 from cuvis_ai_core.utils.icon_helpers import get_node_icon
 from cuvis_ai_schemas.enums import NodeCategory
 from cuvis_ai_schemas.pipeline import PortSpec
@@ -168,16 +169,6 @@ def _icon_svg_for(node_class: type, class_name: str, category: NodeCategory) -> 
     return svg_bytes.decode("utf-8") if svg_bytes else ""
 
 
-def _doc_summary_for(node_class: type) -> str:
-    """First paragraph of the class docstring on one line; empty when there is none."""
-    doc = inspect.getdoc(node_class)
-    if not doc:
-        return ""
-    # First paragraph of the docstring, single-line.
-    first_para = doc.split("\n\n", 1)[0]
-    return " ".join(first_para.split())
-
-
 def _import_class(fqcn: str) -> type:
     """Import ``pkg.module.Class`` and return the class."""
     module_path, _, class_name = fqcn.rpartition(".")
@@ -206,7 +197,7 @@ def _entry_from_class(fqcn: str, node_class: type) -> PluginCapabilityEntry:
         icon_svg=_icon_svg_for(node_class, short_name, category),
         input_specs=_specs_map_to_node(getattr(node_class, "INPUT_SPECS", {})),
         output_specs=_specs_map_to_node(getattr(node_class, "OUTPUT_SPECS", {})),
-        doc_summary=_doc_summary_for(node_class),
+        doc_summary=doc_summary_for(node_class),
     )
 
 

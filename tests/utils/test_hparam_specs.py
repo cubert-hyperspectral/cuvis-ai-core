@@ -1,0 +1,981 @@
+"""Tests for cuvis_ai_core.utils.hparam_specs: deriving HparamSpec from constructors."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from enum import Enum
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
+
+import pytest
+from cuvis_ai_schemas.grpc.conversions import hparam_spec_to_proto
+from cuvis_ai_schemas.plugin import HparamSpec
+
+from cuvis_ai_core.utils.hparam_specs import (
+    DerivedHparams,
+    derive_hparam_specs,
+    doc_summary_for,
+)
+
+if TYPE_CHECKING:
+    # Only importable at type-check time: used to test the "unresolvable annotation" rule.
+    from tests.utils._only_for_typing import GhostType  # noqa: F401
+
+
+# ---------------------------------------------------------------------------
+# Fixture classes. None of these are real cuvis-ai-core Node subclasses: the
+# derivation walks plain __init__ signatures and MRO, stopping at Node, so a
+# stand-in base plays the role of Node without importing torch.
+# ---------------------------------------------------------------------------
+class _StopBase:
+    """Stands in for cuvis_ai_core.node.node.Node: the walk stops here.
+
+    Node.__init__ itself takes ``**kwargs``, but it is excluded from the walk
+    by name (it is the stop point, not a class the walk ever visits), so this
+    stand-in takes none: that reproduces "never visited" without the
+    production code needing to special-case a test fixture.
+    """
+
+    def __init__(self, *args: Any) -> None:
+        pass
+
+
+class Color(Enum):
+    """Pick a colour.
+
+    Attributes
+    ----------
+    RED : str
+        The warm one.
+    """
+
+    RED = "red"
+    GREEN = "green"
+
+
+class BadEnum(Enum):
+    """An enum whose member values are not JSON scalars."""
+
+    A = object()
+    B = object()
+
+
+class Scalars(_StopBase):
+    """Every scalar type rule in one constructor.
+
+    Parameters
+    ----------
+    count : int
+        How many items to keep.
+    ratio : float
+        A fraction between 0 and 1.
+    mixed : int or float
+        Either an int or a float; always reported as float.
+    flag : bool
+        Turns the thing on.
+    label : str
+        A free-form label.
+    where : Path
+        Where to read from.
+    """
+
+    def __init__(
+        self,
+        count: int = 3,
+        ratio: float = 0.5,
+        mixed: int | float = 1,
+        flag: bool = True,
+        label: str = "x",
+        where: Path = Path("."),
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+
+
+class Literals(_StopBase):
+    """Literal-typed parameters.
+
+    Args:
+        mode: One of three fixed strings.
+        level: One of three fixed numbers.
+        active: A boolean literal, which is just bool.
+    """
+
+    def __init__(
+        self,
+        mode: Literal["fast", "slow", "auto"] = "auto",
+        level: Literal[1, 2, 3] = 1,
+        active: Literal[True, False] = True,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+
+
+class EnumParam(_StopBase):
+    """An Enum subclass parameter and a union with None.
+
+    Args:
+        color: The chosen colour.
+        shade: Either a colour or None.
+    """
+
+    def __init__(
+        self,
+        color: Color = Color.RED,
+        shade: Color | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+
+
+class StrOrEnum(_StopBase):
+    """A parameter typed as str or an Enum subclass.
+
+    Args:
+        value: Either a plain string or a Color.
+    """
+
+    def __init__(self, value: str | Color = "red", **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+class Nullable(_StopBase):
+    """An X | None parameter with no default.
+
+    Args:
+        maybe: An optional count with no default value.
+    """
+
+    def __init__(self, maybe: int | None = None, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+class Lists(_StopBase):
+    """Every list-shaped type rule.
+
+    Args:
+        items: A plain list of ints.
+        seq: A sequence of strings.
+        it: An iterable of floats.
+        pair: Exactly 2 ints.
+        many: A tuple of a repeated int.
+        colors: A list of Color values.
+    """
+
+    def __init__(
+        self,
+        items: list[int] = (1, 2),  # type: ignore[assignment]
+        seq: "list[str]" = (),  # type: ignore[assignment]
+        it: list[float] = (),  # type: ignore[assignment]
+        pair: tuple[int, int] = (1, 2),
+        many: tuple[int, ...] = (1, 2, 3),
+        colors: list[Color] = (),  # type: ignore[assignment]
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+
+
+from collections.abc import Iterable, Sequence  # noqa: E402
+
+
+class Lists2(_StopBase):
+    """Sequence and Iterable spelled with the typing ABCs.
+
+    Args:
+        seq: A sequence of strings.
+        it: An iterable of floats.
+    """
+
+    def __init__(
+        self,
+        seq: Sequence[str] = (),
+        it: Iterable[float] = (),
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+
+
+class JsonParams(_StopBase):
+    """Parameters that only ``json`` can carry.
+
+    Args:
+        mapping: A free-form dict.
+        nested: A nested list of lists.
+        mixed_union: An int or a string, a mix json carries.
+        anything: Anything at all.
+    """
+
+    def __init__(
+        self,
+        mapping: dict[str, int] = {},  # noqa: B006
+        nested: list[list[int]] = (),  # type: ignore[assignment]
+        mixed_union: int | str = 1,
+        anything: Any = None,
+        unannotated_dict=None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+
+
+class _NotJSON:
+    """A type JSON cannot carry, used only to type-hint a not-described param."""
+
+
+class _AlsoNotJSON:
+    """A second type JSON cannot carry, for a union of two not-JSON types."""
+
+
+class NotDescribed(_StopBase):
+    """Parameters nothing can describe.
+
+    Args:
+        model: A torch-like module (stands in for nn.Module).
+        fn: A callable.
+        strange: A union of two things, neither of which json carries.
+    """
+
+    def __init__(
+        self,
+        model: _NotJSON = None,  # type: ignore[assignment]
+        fn: "callable" = None,  # type: ignore[assignment]
+        strange: "_NotJSON | _AlsoNotJSON" = None,  # type: ignore[assignment]
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+
+
+class Unannotated(_StopBase):
+    """A parameter with no annotation at all.
+
+    Args:
+        guess: Takes the type of its scalar default.
+    """
+
+    def __init__(self, guess=7, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+class UnresolvableAnnotation(_StopBase):
+    """A parameter annotated with a name only imported under TYPE_CHECKING.
+
+    Args:
+        ghost: Cannot be resolved at runtime; falls back to its scalar default.
+    """
+
+    def __init__(self, ghost: "GhostType" = 5, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+class Defaults(_StopBase):
+    """Default conversion rules.
+
+    Args:
+        as_tuple: A tuple default, converted to a list.
+        as_enum: An Enum member default, converted to its value.
+        as_path: A Path default, converted to text.
+        as_none: A None default with no annotation hint beyond nullability.
+        required_one: No default at all.
+    """
+
+    def __init__(
+        self,
+        as_tuple: tuple[int, ...] = (1, 2, 3),
+        as_enum: Color = Color.GREEN,
+        as_path: Path = Path("a/b"),
+        as_none: int | None = None,
+        required_one: int = ...,  # placeholder, overridden below
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+
+
+# inspect.signature reads a real "no default" only via Parameter.empty, which a
+# plain def cannot spell for a non-last parameter; redefine with the real shape.
+def _make_defaults_required():
+    ns: dict[str, Any] = {}
+    exec(
+        "class _DefaultsReq(_StopBase):\n"
+        "    '''Default conversion rules, with one required parameter.\n\n"
+        "    Args:\n"
+        "        as_tuple: A tuple default, converted to a list.\n"
+        "        as_enum: An Enum member default, converted to its value.\n"
+        "        as_path: A Path default, converted to text.\n"
+        "        as_none: A None default with no default value.\n"
+        "        required_one: No default at all.\n"
+        "    '''\n"
+        "    def __init__(self, required_one: int, as_tuple: tuple = (1, 2, 3),\n"
+        "                 as_enum: Color = Color.GREEN, as_path: Path = Path('a/b'),\n"
+        "                 as_none: int | None = None, **kwargs):\n"
+        "        super().__init__(**kwargs)\n",
+        {"_StopBase": _StopBase, "Color": Color, "Path": Path},
+        ns,
+    )
+    return ns["_DefaultsReq"]
+
+
+DefaultsReq = _make_defaults_required()
+
+
+class NonFiniteDefault(_StopBase):
+    """A float parameter whose default is not finite.
+
+    Args:
+        value: Not a finite number.
+    """
+
+    def __init__(self, value: float = float("nan"), **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+# ---------------------------------------------------------------------------
+# Base class walk fixtures
+# ---------------------------------------------------------------------------
+class WalkBase(_StopBase):
+    """A base in the middle of the walk.
+
+    Args:
+        base_a: Inherited unless excluded or fixed by a subclass.
+        base_b: Always inherited.
+    """
+
+    def __init__(self, base_a: int = 1, base_b: int = 2, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+class WalkMid(WalkBase):
+    """A middle class that fixes one base parameter explicitly (keyword).
+
+    Args:
+        mid_only: Only this class declares it.
+    """
+
+    def __init__(self, mid_only: int = 9, **kwargs: Any) -> None:
+        super().__init__(base_a=100, **kwargs)
+
+
+class WalkSub(WalkMid):
+    """The leaf class of the walk.
+
+    Args:
+        sub_only: Only this class declares it.
+    """
+
+    def __init__(self, sub_only: int = 0, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+class PositionalFix(WalkBase):
+    """Fixes a base parameter by position instead of keyword.
+
+    Args:
+        p_only: Only this class declares it.
+    """
+
+    def __init__(self, p_only: int = 0, *args: Any, **kwargs: Any) -> None:
+        # Positional form: 100 maps onto WalkBase's first parameter, base_a.
+        super().__init__(100, **kwargs)
+
+
+class KwargsOnlySub(WalkBase):
+    """A subclass whose own __init__ only has **kwargs: contributes nothing new."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+class NoKwargsBase:
+    """A base whose __init__ accepts no **kwargs: the walk stops after it."""
+
+    def __init__(self, fixed_thing: int = 1) -> None:
+        pass
+
+
+class StopsAtNoKwargs(NoKwargsBase):
+    """A subclass of a base with no **kwargs.
+
+    Args:
+        own_thing: Declared here.
+    """
+
+    def __init__(self, own_thing: int = 1, **kwargs: Any) -> None:
+        # NoKwargsBase.__init__ takes no **kwargs, so it is not even callable
+        # this way in real code; the derivation only inspects signatures, so
+        # this still exercises "stop after a class whose __init__ takes no
+        # **kwargs" without needing this constructor to be truly callable.
+        pass
+
+
+class ExcludeAndSpecs(_StopBase):
+    """Exercises HPARAM_EXCLUDE and HPARAM_SPECS.
+
+    Args:
+        hidden: Excluded via HPARAM_EXCLUDE.
+        tuned: Gets min/max/choices/description from HPARAM_SPECS.
+        promoted: A str promoted to enum via choices.
+    """
+
+    HPARAM_EXCLUDE = ("hidden",)
+    HPARAM_SPECS = {
+        "tuned": {"min": 0, "max": 10, "description": "Overridden description."},
+        "promoted": {"choices": ["a", "b"]},
+    }
+
+    def __init__(
+        self,
+        hidden: int = 1,
+        tuned: int = 5,
+        promoted: str = "a",
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+
+
+class ExcludeAndSpecsSub(ExcludeAndSpecs):
+    """Merges HPARAM_SPECS with the base, field by field.
+
+    Args:
+        extra: A new parameter on the subclass.
+    """
+
+    HPARAM_EXCLUDE = ("extra_hidden",)
+    HPARAM_SPECS = {"tuned": {"max": 20}}
+
+    def __init__(self, extra: int = 1, extra_hidden: int = 1, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+class UnknownSpecName(_StopBase):
+    """HPARAM_SPECS names a parameter nothing in the chain takes."""
+
+    HPARAM_SPECS = {"nope": {"min": 0}}
+
+    def __init__(self, real: int = 1, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+class UnknownSpecKey(_StopBase):
+    """HPARAM_SPECS uses a key the merge does not recognise."""
+
+    HPARAM_SPECS = {"real": {"bogus_key": 1}}
+
+    def __init__(self, real: int = 1, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+class DocstringOnly(_StopBase):
+    """Numpy-style class docstring only (no __init__ docstring).
+
+    Parameters
+    ----------
+    alpha : float
+        The class-level description.
+    """
+
+    def __init__(self, alpha: float = 1.0, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+class InitWinsDocstring(_StopBase):
+    """Class docstring description for beta.
+
+    Parameters
+    ----------
+    beta : float
+        The class-level description, overridden by __init__.
+    """
+
+    def __init__(self, beta: float = 1.0, **kwargs: Any) -> None:
+        """Construct it.
+
+        Args:
+            beta: The __init__ description wins.
+        """
+        super().__init__(**kwargs)
+
+
+class GoogleCombinedArgs(_StopBase):
+    """Google-style combined name list.
+
+    Args:
+        a, b: Shared description for both.
+    """
+
+    def __init__(self, a: int = 1, b: int = 2, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+class SignatureOrder(_StopBase):
+    """Checks that derived specs preserve signature order across bases.
+
+    Args:
+        own_first: Declared on this class.
+        own_second: Declared on this class, after own_first.
+    """
+
+    def __init__(self, own_first: int = 1, own_second: int = 2, **kwargs: Any) -> None:
+        super().__init__(base_a=1, **kwargs)
+        # base_b is inherited from WalkBase in signature order after the
+        # subclass's own parameters.
+
+
+class SignatureOrderSub(WalkBase):
+    def __init__(self, own_first: int = 1, own_second: int = 2, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+# ---------------------------------------------------------------------------
+# Scalar type rules
+# ---------------------------------------------------------------------------
+def test_scalar_type_rules():
+    derived = derive_hparam_specs(Scalars)
+    assert derived.not_described == ()
+    assert derived.specs == {
+        "count": HparamSpec(
+            type="int", default=3, description="How many items to keep."
+        ),
+        "ratio": HparamSpec(
+            type="float", default=0.5, description="A fraction between 0 and 1."
+        ),
+        "mixed": HparamSpec(
+            type="float",
+            default=1.0,
+            description="Either an int or a float; always reported as float.",
+        ),
+        "flag": HparamSpec(
+            type="bool", default=True, description="Turns the thing on."
+        ),
+        "label": HparamSpec(type="str", default="x", description="A free-form label."),
+        "where": HparamSpec(type="str", default=".", description="Where to read from."),
+    }
+
+
+def test_literal_type_rules():
+    derived = derive_hparam_specs(Literals)
+    assert derived.specs == {
+        "mode": HparamSpec(
+            type="enum",
+            choices=["fast", "slow", "auto"],
+            default="auto",
+            description="One of three fixed strings.",
+        ),
+        "level": HparamSpec(
+            type="enum",
+            choices=[1, 2, 3],
+            default=1,
+            description="One of three fixed numbers.",
+        ),
+        "active": HparamSpec(
+            type="bool",
+            default=True,
+            description="A boolean literal, which is just bool.",
+        ),
+    }
+
+
+def test_enum_subclass_and_nullable_enum():
+    derived = derive_hparam_specs(EnumParam)
+    assert derived.specs == {
+        "color": HparamSpec(
+            type="enum",
+            choices=["red", "green"],
+            default="red",
+            description="The chosen colour.",
+        ),
+        "shade": HparamSpec(
+            type="enum",
+            choices=["red", "green"],
+            default=None,
+            nullable=True,
+            description="Either a colour or None.",
+        ),
+    }
+
+
+def test_bad_enum_values_fall_back_to_json():
+    class BadEnumParam(_StopBase):
+        """Args:
+        value: An enum whose values are not JSON scalars.
+        """
+
+        def __init__(self, value: BadEnum = BadEnum.A, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+
+    derived = derive_hparam_specs(BadEnumParam)
+    assert derived.not_described == ("value",)
+
+
+def test_str_or_enum_union():
+    derived = derive_hparam_specs(StrOrEnum)
+    assert derived.specs == {
+        "value": HparamSpec(
+            type="enum",
+            choices=["red", "green"],
+            default="red",
+            description="Either a plain string or a Color.",
+        ),
+    }
+
+
+def test_nullable_without_default():
+    derived = derive_hparam_specs(Nullable)
+    assert derived.specs == {
+        "maybe": HparamSpec(
+            type="int",
+            nullable=True,
+            default=None,
+            description="An optional count with no default value.",
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# List-shaped types
+# ---------------------------------------------------------------------------
+def test_list_shaped_types():
+    derived = derive_hparam_specs(Lists)
+    assert derived.specs["items"] == HparamSpec(
+        type="int", is_list=True, default=[1, 2], description="A plain list of ints."
+    )
+    assert derived.specs["seq"] == HparamSpec(
+        type="str", is_list=True, default=[], description="A sequence of strings."
+    )
+    assert derived.specs["it"] == HparamSpec(
+        type="float", is_list=True, default=[], description="An iterable of floats."
+    )
+    assert derived.specs["pair"] == HparamSpec(
+        type="int",
+        is_list=True,
+        default=[1, 2],
+        description="Exactly 2 ints. Exactly 2 values.",
+    )
+    assert derived.specs["many"] == HparamSpec(
+        type="int",
+        is_list=True,
+        default=[1, 2, 3],
+        description="A tuple of a repeated int.",
+    )
+    assert derived.specs["colors"] == HparamSpec(
+        type="enum",
+        is_list=True,
+        choices=["red", "green"],
+        default=[],
+        description="A list of Color values.",
+    )
+
+
+def test_sequence_and_iterable_typing_abcs():
+    derived = derive_hparam_specs(Lists2)
+    assert derived.specs["seq"] == HparamSpec(
+        type="str", is_list=True, default=[], description="A sequence of strings."
+    )
+    assert derived.specs["it"] == HparamSpec(
+        type="float", is_list=True, default=[], description="An iterable of floats."
+    )
+
+
+# ---------------------------------------------------------------------------
+# json type
+# ---------------------------------------------------------------------------
+def test_json_type_rules():
+    derived = derive_hparam_specs(JsonParams)
+    assert derived.specs["mapping"] == HparamSpec(
+        type="json", default={}, description="A free-form dict."
+    )
+    assert derived.specs["nested"] == HparamSpec(
+        type="json", default=[], description="A nested list of lists."
+    )
+    assert derived.specs["mixed_union"] == HparamSpec(
+        type="json", default=1, description="An int or a string, a mix json carries."
+    )
+    assert derived.specs["anything"] == HparamSpec(
+        type="json", default=None, nullable=True, description="Anything at all."
+    )
+    # Unannotated with a non-scalar default falls through to json, not required.
+    assert derived.specs["unannotated_dict"] == HparamSpec(
+        type="json", default=None, nullable=True, description=""
+    )
+
+
+def test_unannotated_with_scalar_default():
+    derived = derive_hparam_specs(Unannotated)
+    assert derived.specs == {
+        "guess": HparamSpec(
+            type="int", default=7, description="Takes the type of its scalar default."
+        ),
+    }
+
+
+def test_unresolvable_annotation_falls_back_to_scalar_default():
+    derived = derive_hparam_specs(UnresolvableAnnotation)
+    assert derived.specs == {
+        "ghost": HparamSpec(
+            type="int",
+            default=5,
+            description="Cannot be resolved at runtime; falls back to its scalar default.",
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Not described
+# ---------------------------------------------------------------------------
+def test_not_described_tensor_and_callable():
+    derived = derive_hparam_specs(NotDescribed)
+    assert set(derived.not_described) == {"model", "fn", "strange"}
+    assert derived.specs == {}
+
+
+def test_union_mixing_not_json_with_json_able_is_json():
+    class MixedNotJson(_StopBase):
+        """Args:
+        value: A not-JSON type mixed with int: json carries it.
+        """
+
+        def __init__(self, value: "_NotJSON | int" = 1, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+
+    derived = derive_hparam_specs(MixedNotJson)
+    assert derived.specs == {
+        "value": HparamSpec(
+            type="json",
+            default=1,
+            description="A not-JSON type mixed with int: json carries it.",
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Defaults
+# ---------------------------------------------------------------------------
+def test_default_conversions():
+    derived = derive_hparam_specs(Defaults)
+    assert derived.specs["as_tuple"] == HparamSpec(
+        type="int",
+        is_list=True,
+        default=[1, 2, 3],
+        description="A tuple default, converted to a list.",
+    )
+    assert derived.specs["as_enum"] == HparamSpec(
+        type="enum",
+        choices=["red", "green"],
+        default="green",
+        description="An Enum member default, converted to its value.",
+    )
+    assert derived.specs["as_path"] == HparamSpec(
+        type="str",
+        default="a/b" if "/" in str(Path("a/b")) else str(Path("a/b")),
+        description="A Path default, converted to text.",
+    )
+    assert derived.specs["as_none"] == HparamSpec(
+        type="int",
+        nullable=True,
+        default=None,
+        description="A None default with no annotation hint beyond nullability.",
+    )
+
+
+def test_required_parameter_has_no_default():
+    derived = derive_hparam_specs(DefaultsReq)
+    assert derived.specs["required_one"] == HparamSpec(
+        type="int", required=True, description="No default at all."
+    )
+
+
+def test_non_finite_default_falls_back_to_json_or_not_described():
+    derived = derive_hparam_specs(NonFiniteDefault)
+    # float refuses NaN; json also refuses NaN (not a JSON value) -> not described.
+    assert derived.not_described == ("value",)
+
+
+# ---------------------------------------------------------------------------
+# Base class walk
+# ---------------------------------------------------------------------------
+def test_base_class_walk_subclass_wins_and_inherits():
+    derived = derive_hparam_specs(WalkSub)
+    names = set(derived.specs)
+    assert names == {"sub_only", "mid_only", "base_b"}
+    # base_a is excluded: WalkMid's super().__init__ call fixes it explicitly.
+    assert "base_a" not in names
+
+
+def test_positional_super_call_excludes_base_param():
+    derived = derive_hparam_specs(PositionalFix)
+    # base_a is fixed positionally (100) and excluded; base_b is still inherited.
+    assert set(derived.specs) == {"p_only", "base_b"}
+
+
+def test_kwargs_only_subclass_contributes_nothing_new():
+    derived = derive_hparam_specs(KwargsOnlySub)
+    assert set(derived.specs) == {"base_a", "base_b"}
+
+
+def test_stops_after_base_with_no_kwargs():
+    derived = derive_hparam_specs(StopsAtNoKwargs)
+    assert set(derived.specs) == {"own_thing", "fixed_thing"}
+
+
+def test_signature_order_own_params_first_then_bases():
+    derived = derive_hparam_specs(SignatureOrderSub)
+    assert list(derived.specs) == ["own_first", "own_second", "base_a", "base_b"]
+
+
+# ---------------------------------------------------------------------------
+# HPARAM_EXCLUDE / HPARAM_SPECS
+# ---------------------------------------------------------------------------
+def test_hparam_exclude_removes_a_parameter():
+    derived = derive_hparam_specs(ExcludeAndSpecs)
+    assert "hidden" not in derived.specs
+    assert "hidden" not in derived.not_described
+
+
+def test_hparam_specs_merge_and_promotion_to_enum():
+    derived = derive_hparam_specs(ExcludeAndSpecs)
+    assert derived.specs["tuned"] == HparamSpec(
+        type="int", default=5, min=0, max=10, description="Overridden description."
+    )
+    assert derived.specs["promoted"] == HparamSpec(
+        type="enum",
+        choices=["a", "b"],
+        default="a",
+        description="A str promoted to enum via choices.",
+    )
+
+
+def test_hparam_specs_inherited_merge_field_by_field():
+    derived = derive_hparam_specs(ExcludeAndSpecsSub)
+    # tuned: base sets min/max/description, subclass overrides only max.
+    assert derived.specs["tuned"] == HparamSpec(
+        type="int", default=5, min=0, max=20, description="Overridden description."
+    )
+    assert "extra" in derived.specs
+    assert "extra_hidden" not in derived.specs
+    assert "extra_hidden" not in derived.not_described
+
+
+def test_hparam_exclude_united_along_bases():
+    assert set(derive_hparam_specs(ExcludeAndSpecsSub).specs) == {
+        "promoted",
+        "tuned",
+        "extra",
+    }
+
+
+def test_dropped_inherited_hparam_specs_entry():
+    class Dropped(ExcludeAndSpecs):
+        """Drops 'tuned' by not offering it any more."""
+
+        HPARAM_EXCLUDE = ("tuned",)
+
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+
+    derived = derive_hparam_specs(Dropped)
+    assert "tuned" not in derived.specs
+    assert "tuned" not in derived.not_described
+
+
+def test_unknown_spec_name_raises():
+    with pytest.raises(ValueError, match="nope"):
+        derive_hparam_specs(UnknownSpecName)
+
+
+def test_unknown_spec_key_raises():
+    with pytest.raises(ValueError, match="bogus_key"):
+        derive_hparam_specs(UnknownSpecKey)
+
+
+# ---------------------------------------------------------------------------
+# Docstring descriptions
+# ---------------------------------------------------------------------------
+def test_numpy_docstring_description():
+    derived = derive_hparam_specs(DocstringOnly)
+    assert derived.specs["alpha"].description == "The class-level description."
+
+
+def test_init_docstring_wins_over_class_docstring():
+    derived = derive_hparam_specs(InitWinsDocstring)
+    assert derived.specs["beta"].description == "The __init__ description wins."
+
+
+def test_google_combined_name_list():
+    derived = derive_hparam_specs(GoogleCombinedArgs)
+    assert derived.specs["a"].description == "Shared description for both."
+    assert derived.specs["b"].description == "Shared description for both."
+
+
+# ---------------------------------------------------------------------------
+# doc_summary_for
+# ---------------------------------------------------------------------------
+def test_doc_summary_for_first_paragraph():
+    class Documented:
+        """First line of the summary.
+
+        More detail that is not part of the summary.
+        """
+
+    assert doc_summary_for(Documented) == "First line of the summary."
+
+
+def test_doc_summary_for_no_docstring():
+    class Undocumented:
+        pass
+
+    assert doc_summary_for(Undocumented) == ""
+
+
+# ---------------------------------------------------------------------------
+# Every derived spec round-trips through the proto converter
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "node_class",
+    [
+        Scalars,
+        Literals,
+        EnumParam,
+        StrOrEnum,
+        Nullable,
+        Lists,
+        Lists2,
+        JsonParams,
+        Unannotated,
+        Defaults,
+        DefaultsReq,
+        ExcludeAndSpecs,
+        ExcludeAndSpecsSub,
+        DocstringOnly,
+        InitWinsDocstring,
+    ],
+)
+def test_every_derived_spec_converts_to_proto(node_class):
+    derived = derive_hparam_specs(node_class)
+    for name, spec in derived.specs.items():
+        hparam_spec_to_proto(name, spec)  # raises on anything the wire cannot carry
+
+
+# ---------------------------------------------------------------------------
+# No torch / Node import at module import time
+# ---------------------------------------------------------------------------
+def test_module_imports_without_torch_or_node():
+    script = (
+        "import sys\n"
+        "import cuvis_ai_core.utils.hparam_specs\n"
+        "assert 'torch' not in sys.modules, 'torch was imported'\n"
+        "assert 'cuvis_ai_core.node.node' not in sys.modules, 'Node was imported'\n"
+        "print('OK')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", script],
+        capture_output=True,
+        text=True,
+        cwd=Path(__file__).resolve().parents[2],
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "OK" in result.stdout
+
+
+def test_derived_hparams_is_frozen_dataclass():
+    derived = derive_hparam_specs(Scalars)
+    assert isinstance(derived, DerivedHparams)
+    with pytest.raises(Exception):
+        derived.specs = {}  # type: ignore[misc]
