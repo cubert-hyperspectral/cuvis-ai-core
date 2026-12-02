@@ -8,10 +8,12 @@ into a valid :class:`~cuvis_ai_schemas.plugin.HparamSpec`, even as ``json``,
 is reported by name instead.
 
 This module must stay free of ``torch`` and of
-``cuvis_ai_core.node.node.Node`` at import time, so that importing it (for
-example from ``cuvis_ai_core.grpc.plugin_service``) never pulls torch into a
-process that only answers a catalog RPC. ``derive_hparam_specs`` imports
-``Node`` lazily, the same way ``cuvis_ai_core.utils.node_registry`` does.
+``cuvis_ai_core.node.node.Node`` at import time, so that importing it on its
+own never pulls torch into a process that only answers a catalog RPC.
+``derive_hparam_specs`` imports ``Node`` lazily, the same way
+``cuvis_ai_core.utils.node_registry`` does. ``cuvis_ai_core.grpc.plugin_service``
+pulls in torch through its other, pre-existing imports regardless, so this
+guarantee covers only this module in isolation.
 """
 
 from __future__ import annotations
@@ -866,8 +868,19 @@ def derive_hparam_specs(node_class: type) -> DerivedHparams:
 
 def _apply_override(
     spec: HparamSpec, override: dict[str, Any], name: str, klass: type
-) -> HparamSpec:
-    """Apply a merged ``HPARAM_SPECS`` entry on top of a derived spec."""
+) -> HparamSpec | None:
+    """Apply a merged ``HPARAM_SPECS`` entry on top of a derived spec.
+
+    Returns ``None`` when the resulting combination of bounds, choices and
+    default is one the schema itself refuses (an inverted range, a default
+    outside the narrowed bounds, a default that no longer matches a
+    promoted ``enum``'s choices, and so on): that is a per-parameter failure
+    like any other in this module, reported through ``not_described`` rather
+    than raised. A ``choices`` override on a type that can never take
+    choices (``bool``, ``json``) is a different kind of mistake, an
+    irreconcilable declaration rather than a value the schema refuses, and
+    stays a hard :class:`ValueError`.
+    """
     data = spec.model_dump(by_alias=True)
     if "description" in override:
         data["description"] = override["description"]
@@ -888,7 +901,10 @@ def _apply_override(
                 f"{spec.type!r} parameter; only 'str', 'int', 'float' and 'enum' "
                 "accept choices."
             )
-    return HparamSpec(**data)
+    try:
+        return HparamSpec(**data)
+    except Exception:
+        return None
 
 
 __all__ = ["DerivedHparams", "derive_hparam_specs", "doc_summary_for"]

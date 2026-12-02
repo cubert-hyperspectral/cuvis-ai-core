@@ -217,6 +217,37 @@ class ValidNode(Node):
         registered = self.session_manager.get_session(session_id).registered_plugins
         assert "rel_plugin" not in registered
 
+    def test_load_plugin_refuses_a_package_source(self):
+        """A package-source manifest is refused in-band: this core cannot install it.
+
+        The refusal names the plugin, the package and the index, and happens
+        before the manifest is ever recorded in the session's catalog.
+        """
+        session_id = self.session_manager.create_session()
+        request = cuvis_ai_pb2.LoadPluginRequest(
+            session_id=session_id,
+            manifest=cuvis_ai_pb2.PluginManifest(
+                config_bytes=_manifest_config_bytes(
+                    {
+                        "name": "closed_plugin",
+                        "package_name": "cuvis-ai-closed-samples",
+                        "version": "==0.1.0",
+                        "index": "cubert-closed",
+                        "capabilities": [
+                            {"class_name": "closed.pkg.Node", "hparams": {}}
+                        ],
+                    }
+                )
+            ),
+        )
+        response = self.plugin_service.load_plugin(request, self.mock_context)
+        assert response.registered_plugin == ""
+        assert "closed_plugin" in response.error
+        assert "cuvis-ai-closed-samples" in response.error
+        assert "cubert-closed" in response.error
+        registered = self.session_manager.get_session(session_id).registered_plugins
+        assert "closed_plugin" not in registered
+
     def test_load_plugin_invalid_session(self):
         """Test loading a plugin with non-existent session."""
         # Create request with invalid session_id. The session guard fires
@@ -734,6 +765,138 @@ class TestPluginServiceMetadata:
         assert recovered == {NodeTag.HYPERSPECTRAL, NodeTag.LEARNABLE, NodeTag.TORCH}
         assert len(annotated.icon_svg) > 0
 
+    def test_list_available_nodes_builtin_hparams_declared_with_specs(self):
+        """A builtin node with constructor parameters gets its hparams derived
+        and ``hparams_declared`` set, and its doc_summary comes from the class
+        docstring via ``doc_summary_for``."""
+        session_id = self.session_manager.create_session()
+
+        from cuvis_ai_core.node import Node
+
+        @NodeRegistry.register
+        class ParamNode(Node):
+            """A node with one tunable threshold."""
+
+            INPUT_SPECS = {}
+            OUTPUT_SPECS = {}
+
+            def __init__(self, threshold: float = 0.5, **kwargs):
+                super().__init__(**kwargs)
+
+            def forward(self, **inputs):
+                return {}
+
+            def load(self, params, serial_dir):
+                pass
+
+        request = cuvis_ai_pb2.ListAvailableNodesRequest(session_id=session_id)
+        response = self.plugin_service.list_available_nodes(request, self.mock_context)
+
+        node = next(n for n in response.nodes if n.class_name == "ParamNode")
+        assert node.hparams_declared is True
+        assert node.doc_summary == "A node with one tunable threshold."
+        by_name = {h.name: h for h in node.hparams}
+        assert "threshold" in by_name
+
+        import json
+
+        assert json.loads(by_name["threshold"].default_json) == 0.5
+
+    def test_list_available_nodes_builtin_hparams_declared_without_params(self):
+        """A builtin node without constructor parameters is still declared,
+        just with an empty hparams list."""
+        session_id = self.session_manager.create_session()
+
+        from cuvis_ai_core.node import Node
+
+        @NodeRegistry.register
+        class NoParamNode(Node):
+            INPUT_SPECS = {}
+            OUTPUT_SPECS = {}
+
+            def forward(self, **inputs):
+                return {}
+
+            def load(self, params, serial_dir):
+                pass
+
+        request = cuvis_ai_pb2.ListAvailableNodesRequest(session_id=session_id)
+        response = self.plugin_service.list_available_nodes(request, self.mock_context)
+
+        node = next(n for n in response.nodes if n.class_name == "NoParamNode")
+        assert node.hparams_declared is True
+        assert list(node.hparams) == []
+
+    def test_derive_builtin_hparams_caches_per_class(self, monkeypatch):
+        """Two catalog listings for the same builtin class derive its hparams
+        once; the second answer comes from the cache."""
+        from cuvis_ai_core.grpc import plugin_service as plugin_service_mod
+        from cuvis_ai_core.node import Node
+
+        @NodeRegistry.register
+        class CachedParamNode(Node):
+            INPUT_SPECS = {}
+            OUTPUT_SPECS = {}
+
+            def __init__(self, threshold: float = 0.5, **kwargs):
+                super().__init__(**kwargs)
+
+            def forward(self, **inputs):
+                return {}
+
+            def load(self, params, serial_dir):
+                pass
+
+        plugin_service_mod._derive_builtin_hparams.cache_clear()
+        spy = Mock(wraps=plugin_service_mod.derive_hparam_specs)
+        monkeypatch.setattr(plugin_service_mod, "derive_hparam_specs", spy)
+
+        session_id = self.session_manager.create_session()
+        request = cuvis_ai_pb2.ListAvailableNodesRequest(session_id=session_id)
+        self.plugin_service.list_available_nodes(request, self.mock_context)
+        self.plugin_service.list_available_nodes(request, self.mock_context)
+
+        calls_for_class = [
+            c for c in spy.call_args_list if c.args[0] is CachedParamNode
+        ]
+        assert len(calls_for_class) == 1
+        assert plugin_service_mod._derive_builtin_hparams.cache_info().hits >= 1
+
+    def test_list_available_nodes_survives_hparam_derivation_failure(self, monkeypatch):
+        """A builtin class whose hparam derivation raises is still listed,
+        with hparams_declared False and no hparams: the node itself is never
+        dropped from the palette over a metadata failure."""
+        from cuvis_ai_core.grpc import plugin_service as plugin_service_mod
+        from cuvis_ai_core.node import Node
+
+        session_id = self.session_manager.create_session()
+
+        @NodeRegistry.register
+        class RaisingDerivationNode(Node):
+            INPUT_SPECS = {}
+            OUTPUT_SPECS = {}
+
+            def forward(self, **inputs):
+                return {}
+
+            def load(self, params, serial_dir):
+                pass
+
+        monkeypatch.setattr(
+            plugin_service_mod,
+            "derive_hparam_specs",
+            Mock(side_effect=Exception("derivation boom")),
+        )
+
+        request = cuvis_ai_pb2.ListAvailableNodesRequest(session_id=session_id)
+        response = self.plugin_service.list_available_nodes(request, self.mock_context)
+
+        node = next(
+            n for n in response.nodes if n.class_name == "RaisingDerivationNode"
+        )
+        assert node.hparams_declared is False
+        assert list(node.hparams) == []
+
     def test_list_available_nodes_default_metadata_for_unannotated_class(self):
         """Unannotated nodes still surface — UNSPECIFIED category, empty tags, fallback icon."""
         session_id = self.session_manager.create_session()
@@ -991,6 +1154,73 @@ def test_catalog_entry_to_node_info_tolerates_bogus_category_and_tags():
     assert info.plugin_name == "my_plugin"
 
 
+def test_catalog_entry_to_node_info_carries_doc_summary():
+    entry = PluginCapabilityEntry(
+        class_name="pkg.mod.SomeNode",
+        input_specs={},
+        output_specs={},
+        doc_summary="One line about the node.",
+    )
+    info = _catalog_entry_to_node_info(entry, "my_plugin")
+    assert info.doc_summary == "One line about the node."
+
+
+def test_catalog_entry_to_node_info_with_hparams_declared():
+    from cuvis_ai_schemas.plugin import HparamSpec
+
+    entry = PluginCapabilityEntry(
+        class_name="pkg.mod.SomeNode",
+        input_specs={},
+        output_specs={},
+        hparams={
+            "threshold": HparamSpec(type="float", default=0.5, min=0.0, max=1.0),
+            "mode": HparamSpec(type="enum", default="fast", choices=["fast", "slow"]),
+        },
+    )
+    info = _catalog_entry_to_node_info(entry, "my_plugin")
+    assert info.hparams_declared is True
+    by_name = {h.name: h for h in info.hparams}
+    assert set(by_name) == {"threshold", "mode"}
+
+    import json
+
+    threshold = by_name["threshold"]
+    assert threshold.type == "float"
+    assert json.loads(threshold.default_json) == 0.5
+    assert threshold.min == 0.0
+    assert threshold.max == 1.0
+
+    mode = by_name["mode"]
+    assert mode.type == "enum"
+    assert json.loads(mode.default_json) == "fast"
+    assert [json.loads(c) for c in mode.choices_json] == ["fast", "slow"]
+
+
+def test_catalog_entry_to_node_info_with_empty_hparams_mapping_is_declared():
+    """An empty ``hparams: {}`` mapping means 'declared, no parameters', not 'undeclared'."""
+    entry = PluginCapabilityEntry(
+        class_name="pkg.mod.SomeNode",
+        input_specs={},
+        output_specs={},
+        hparams={},
+    )
+    info = _catalog_entry_to_node_info(entry, "my_plugin")
+    assert info.hparams_declared is True
+    assert list(info.hparams) == []
+
+
+def test_catalog_entry_to_node_info_without_hparams_is_not_declared():
+    """``hparams`` left unset (``None``) on the manifest entry: not declared."""
+    entry = PluginCapabilityEntry(
+        class_name="pkg.mod.SomeNode",
+        input_specs={},
+        output_specs={},
+    )
+    info = _catalog_entry_to_node_info(entry, "my_plugin")
+    assert info.hparams_declared is False
+    assert list(info.hparams) == []
+
+
 # ---------------------------------------------------------------------------
 # Fast handler coverage: load_plugin / list_loaded_plugins / get_plugin_info
 # guards + the list_available_nodes error-isolation branches. These mirror
@@ -1098,6 +1328,21 @@ class TestPluginServiceFastHandlers:
         assert list(by_name["g"].capabilities) == ["a.B"]
         assert by_name["l"].type == "local"
         assert by_name["l"].source == "."
+
+    def test_plugin_info_names_package_source_type_and_index(self):
+        """A package manifest can never load (``load_plugin`` refuses it), so
+        ``_plugin_info`` is exercised directly on the dict shape a package
+        manifest's ``model_dump()`` would produce."""
+        config = {
+            "name": "closed_plugin",
+            "package_name": "cuvis-ai-closed-samples",
+            "version": "==0.1.0",
+            "index": "cubert-closed",
+            "capabilities": [{"class_name": "closed.pkg.Node"}],
+        }
+        info = plugin_service_mod._plugin_info("closed_plugin", config)
+        assert info.type == "package"
+        assert info.source == "cubert-closed"
 
     def test_get_plugin_info_unknown_session_returns_empty(self):
         resp = self.plugin_service.get_plugin_info(
@@ -1271,3 +1516,39 @@ class TestPluginServiceFastHandlers:
             cuvis_ai_pb2.ListAvailableNodesRequest(session_id=sid), self.mock_context
         )
         assert all(n.plugin_name != "p" for n in resp.nodes)
+
+
+# ---------------------------------------------------------------------------
+# Import-time guarantee: the hparam derivation this module wires in must stay
+# torch-free on its own. plugin_service.py already pulls in torch through its
+# other, pre-existing imports (session_manager, helpers, error_handling), so
+# the guarantee this test pins down is narrower: wiring hparam derivation into
+# plugin_service must not be what makes it depend on torch.
+# ---------------------------------------------------------------------------
+
+
+def test_hparam_specs_import_does_not_import_torch():
+    """Importing cuvis_ai_core.utils.hparam_specs alone must not import torch.
+
+    Run in a subprocess so the parent test session's own torch import (from
+    other test modules, or from cuvis_ai_core.node pulled in elsewhere)
+    cannot hide a real regression. plugin_service.py itself already depends
+    on torch through unrelated, pre-existing imports, so this checks the
+    hparam derivation module in isolation rather than the whole gRPC service.
+    """
+    import subprocess
+    import sys
+
+    probe = (
+        "import sys\n"
+        "import cuvis_ai_core.utils.hparam_specs\n"
+        "assert 'torch' not in sys.modules, "
+        "'cuvis_ai_core.utils.hparam_specs pulled in torch at import time'\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

@@ -36,6 +36,7 @@ from cuvis_ai_core.orchestrator.cache_key import (
 from cuvis_ai_schemas.plugin import (
     GitPluginSource,
     LocalPluginSource,
+    PackagePluginSource,
     PluginManifest,
 )
 
@@ -108,6 +109,21 @@ def host_torch_pins() -> tuple[Mapping[str, str], str | None]:
 
 class RuntimeProjectError(RuntimeError):
     """Raised when the runtime project cannot be generated."""
+
+
+def package_source_refusal(manifest: PackagePluginSource) -> str:
+    """The message for refusing a package-source manifest, naming plugin, package and index.
+
+    This core cannot install a plugin that names a package index yet: there is no
+    composer step that turns a :class:`PackagePluginSource` into a dependency the
+    generated runtime project can resolve. Both plugin entry points (the gRPC
+    catalog registration and the orchestrator's source resolution) refuse such a
+    manifest with this same wording before it reaches any installer.
+    """
+    return (
+        f"{manifest.name}: this core cannot install a plugin from a package index yet "
+        f"(package {manifest.package_name!r} on index {manifest.index!r})."
+    )
 
 
 def resolve_git_tag(repo: str, tag: str) -> str:
@@ -243,6 +259,8 @@ def resolve_plugin_sources(
                     extras=extras,
                 )
             )
+        elif isinstance(cfg, PackagePluginSource):
+            raise RuntimeProjectError(package_source_refusal(cfg))
         else:  # pragma: no cover - exhaustive
             raise RuntimeProjectError(f"Unknown plugin config type: {type(cfg)!r}")
     return tuple(resolved)

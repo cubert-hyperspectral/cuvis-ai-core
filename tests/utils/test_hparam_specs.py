@@ -463,6 +463,15 @@ class UnknownSpecKey(_StopBase):
         super().__init__(**kwargs)
 
 
+class OverrideChoicesOnBool(_StopBase):
+    """HPARAM_SPECS sets 'choices' on a bool parameter: not promotable to enum."""
+
+    HPARAM_SPECS = {"flag": {"choices": [True, False]}}
+
+    def __init__(self, flag: bool = True, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
 class DocstringOnly(_StopBase):
     """Numpy-style class docstring only (no __init__ docstring).
 
@@ -505,7 +514,7 @@ class GoogleCombinedArgs(_StopBase):
         super().__init__(**kwargs)
 
 
-class SignatureOrder(_StopBase):
+class SignatureOrder(WalkBase):
     """Checks that derived specs preserve signature order across bases.
 
     Args:
@@ -515,8 +524,8 @@ class SignatureOrder(_StopBase):
 
     def __init__(self, own_first: int = 1, own_second: int = 2, **kwargs: Any) -> None:
         super().__init__(base_a=1, **kwargs)
-        # base_b is inherited from WalkBase in signature order after the
-        # subclass's own parameters.
+        # base_a is fixed explicitly and excluded; base_b is still inherited
+        # from WalkBase in signature order after the subclass's own params.
 
 
 class SignatureOrderSub(WalkBase):
@@ -697,6 +706,25 @@ def test_json_type_rules():
     )
 
 
+def test_heterogeneous_fixed_tuple_is_json():
+    """A fixed-arity tuple whose element types differ is not list-like: json."""
+
+    class HeteroTuple(_StopBase):
+        """Args:
+        pair: An int and a str, not a repeated type.
+        """
+
+        def __init__(self, pair: tuple[int, str] = (1, "x"), **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+
+    derived = derive_hparam_specs(HeteroTuple)
+    assert derived.specs["pair"] == HparamSpec(
+        type="json",
+        default=[1, "x"],
+        description="An int and a str, not a repeated type.",
+    )
+
+
 def test_unannotated_with_scalar_default():
     derived = derive_hparam_specs(Unannotated)
     assert derived.specs == {
@@ -762,9 +790,14 @@ def test_default_conversions():
         default="green",
         description="An Enum member default, converted to its value.",
     )
+    # A fixed, platform-specific literal (not re-derived from str(Path(...)),
+    # which would compare the implementation's own conversion to itself):
+    # _convert_default's Path branch is plain str(value), so a Path("a/b")
+    # prints with this platform's separator, '\\' on Windows and '/' elsewhere.
+    expected_as_path = "a\\b" if sys.platform == "win32" else "a/b"
     assert derived.specs["as_path"] == HparamSpec(
         type="str",
-        default="a/b" if "/" in str(Path("a/b")) else str(Path("a/b")),
+        default=expected_as_path,
         description="A Path default, converted to text.",
     )
     assert derived.specs["as_none"] == HparamSpec(
@@ -797,27 +830,101 @@ def test_base_class_walk_subclass_wins_and_inherits():
     assert names == {"sub_only", "mid_only", "base_b"}
     # base_a is excluded: WalkMid's super().__init__ call fixes it explicitly.
     assert "base_a" not in names
+    assert derived.specs["sub_only"] == HparamSpec(
+        type="int", default=0, description="Only this class declares it."
+    )
+    assert derived.specs["mid_only"] == HparamSpec(
+        type="int", default=9, description="Only this class declares it."
+    )
+    assert derived.specs["base_b"] == HparamSpec(
+        type="int", default=2, description="Always inherited."
+    )
 
 
 def test_positional_super_call_excludes_base_param():
     derived = derive_hparam_specs(PositionalFix)
     # base_a is fixed positionally (100) and excluded; base_b is still inherited.
     assert set(derived.specs) == {"p_only", "base_b"}
+    assert derived.specs["p_only"] == HparamSpec(
+        type="int", default=0, description="Only this class declares it."
+    )
+    assert derived.specs["base_b"] == HparamSpec(
+        type="int", default=2, description="Always inherited."
+    )
 
 
 def test_kwargs_only_subclass_contributes_nothing_new():
     derived = derive_hparam_specs(KwargsOnlySub)
     assert set(derived.specs) == {"base_a", "base_b"}
+    assert derived.specs["base_a"] == HparamSpec(
+        type="int",
+        default=1,
+        description="Inherited unless excluded or fixed by a subclass.",
+    )
+    assert derived.specs["base_b"] == HparamSpec(
+        type="int", default=2, description="Always inherited."
+    )
+
+
+class BareBaseKeywordFix(WalkBase):
+    """Fixes a base parameter via the bare Base.__init__(self, ...) spelling (keyword).
+
+    Args:
+        mid_only: Only this class declares it.
+    """
+
+    def __init__(self, mid_only: int = 9, **kwargs: Any) -> None:
+        WalkBase.__init__(self, base_a=100, **kwargs)
+
+
+class BareBasePositionalFix(WalkBase):
+    """Fixes a base parameter via the bare Base.__init__(self, ...) spelling (positional).
+
+    Args:
+        p_only: Only this class declares it.
+    """
+
+    def __init__(self, p_only: int = 0, **kwargs: Any) -> None:
+        # Positional form: 100 maps onto WalkBase's first parameter, base_a;
+        # "self" is skipped before the positional offset is applied.
+        WalkBase.__init__(self, 100, **kwargs)
+
+
+def test_bare_base_init_keyword_form_excludes_fixed_param():
+    derived = derive_hparam_specs(BareBaseKeywordFix)
+    assert set(derived.specs) == {"mid_only", "base_b"}
+    assert "base_a" not in derived.specs
+
+
+def test_bare_base_init_positional_form_excludes_fixed_param():
+    derived = derive_hparam_specs(BareBasePositionalFix)
+    assert set(derived.specs) == {"p_only", "base_b"}
+    assert "base_a" not in derived.specs
 
 
 def test_stops_after_base_with_no_kwargs():
     derived = derive_hparam_specs(StopsAtNoKwargs)
     assert set(derived.specs) == {"own_thing", "fixed_thing"}
+    assert derived.specs["own_thing"] == HparamSpec(
+        type="int", default=1, description="Declared here."
+    )
+    assert derived.specs["fixed_thing"] == HparamSpec(
+        type="int", default=1, description=""
+    )
 
 
 def test_signature_order_own_params_first_then_bases():
     derived = derive_hparam_specs(SignatureOrderSub)
     assert list(derived.specs) == ["own_first", "own_second", "base_a", "base_b"]
+
+
+def test_signature_order_preserved_when_a_middle_base_param_is_excluded():
+    """base_a is fixed explicitly (excluded), but that does not disturb where
+    base_b lands in signature order: still right after the subclass's own
+    parameters, same as when nothing is excluded."""
+    derived = derive_hparam_specs(SignatureOrder)
+    assert list(derived.specs) == ["own_first", "own_second", "base_b"]
+    assert "base_a" not in derived.specs
 
 
 # ---------------------------------------------------------------------------
@@ -853,6 +960,25 @@ def test_hparam_specs_inherited_merge_field_by_field():
     assert "extra_hidden" not in derived.not_described
 
 
+def test_hparam_specs_subclass_none_clears_inherited_field():
+    """Setting a field to None on a more-derived class clears it, rather than
+    overwriting it with None: the merged spec falls back to having no bound
+    there at all, distinct from overriding it with a new value."""
+
+    class ClearedMin(ExcludeAndSpecs):
+        HPARAM_SPECS = {"tuned": {"min": None}}
+
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+
+    derived = derive_hparam_specs(ClearedMin)
+    # min is cleared (base set it to 0); max and description stay inherited.
+    assert derived.specs["tuned"] == HparamSpec(
+        type="int", default=5, max=10, description="Overridden description."
+    )
+    assert derived.specs["tuned"].min is None
+
+
 def test_hparam_exclude_united_along_bases():
     assert set(derive_hparam_specs(ExcludeAndSpecsSub).specs) == {
         "promoted",
@@ -875,6 +1001,23 @@ def test_dropped_inherited_hparam_specs_entry():
     assert "tuned" not in derived.not_described
 
 
+def test_dropped_by_explicit_super_fix_with_hparam_specs_entry():
+    """A name an HPARAM_SPECS entry targets, but the subclass fixes it explicitly
+    in its own super().__init__ call, is dropped silently: not an error, and not
+    reported through not_described either (same rule as the HPARAM_EXCLUDE case)."""
+
+    class FixedWithSpec(WalkBase):
+        HPARAM_SPECS = {"base_a": {"min": 0, "max": 5}}
+
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(base_a=100, **kwargs)
+
+    derived = derive_hparam_specs(FixedWithSpec)
+    assert set(derived.specs) == {"base_b"}
+    assert "base_a" not in derived.specs
+    assert "base_a" not in derived.not_described
+
+
 def test_unknown_spec_name_raises():
     with pytest.raises(ValueError, match="nope"):
         derive_hparam_specs(UnknownSpecName)
@@ -883,6 +1026,42 @@ def test_unknown_spec_name_raises():
 def test_unknown_spec_key_raises():
     with pytest.raises(ValueError, match="bogus_key"):
         derive_hparam_specs(UnknownSpecKey)
+
+
+def test_choices_override_on_bool_raises():
+    with pytest.raises(ValueError, match="'bool'"):
+        derive_hparam_specs(OverrideChoicesOnBool)
+
+
+class OverrideRefusedByBounds(_StopBase):
+    """HPARAM_SPECS narrows min above the parameter's own default: schema refuses it."""
+
+    HPARAM_SPECS = {"level": {"min": 5}}
+
+    def __init__(self, level: int = 3, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+class OverrideRefusedByChoiceMismatch(_StopBase):
+    """HPARAM_SPECS promotes to enum while the existing default matches no choice."""
+
+    HPARAM_SPECS = {"mode": {"choices": ["a", "b"]}}
+
+    def __init__(self, mode: str = "zzz", **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+def test_hparam_specs_override_refused_by_schema_is_not_described():
+    """An HPARAM_SPECS override the schema refuses drops the parameter, no crash."""
+    derived = derive_hparam_specs(OverrideRefusedByBounds)
+    assert derived.not_described == ("level",)
+    assert "level" not in derived.specs
+
+
+def test_hparam_specs_override_choice_mismatch_is_not_described():
+    derived = derive_hparam_specs(OverrideRefusedByChoiceMismatch)
+    assert derived.not_described == ("mode",)
+    assert "mode" not in derived.specs
 
 
 # ---------------------------------------------------------------------------

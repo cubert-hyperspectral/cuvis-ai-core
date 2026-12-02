@@ -32,9 +32,65 @@ capabilities:
 
 Each `capabilities` entry is a `PluginCapabilityEntry`: `class_name` (an FQCN) is required; the rest
 is optional palette metadata (`category`, `tags`, `icon_svg`, `input_specs`, `output_specs`,
-`doc_summary`). A `kind: data_module` entry instead registers a data module (it carries
+`doc_summary`, `hparams`). A `kind: data_module` entry instead registers a data module (it carries
 `data_module_name` + pip `extras` and never appears in the node palette). A manifest may also
 carry its own top-level `extras` (see [Optional heavy dependencies](#optional-heavy-dependencies)).
+
+### Declaring a node's parameters (`hparams`)
+
+A capability entry's `hparams` mapping describes the node's constructor: one `HparamSpec` per
+parameter, keyed by name.
+
+```yaml
+capabilities:
+  - class_name: cuvis_ai_adaclip.node.AdaCLIPDetector
+    hparams:
+      threshold:
+        type: float
+        default: 0.5
+        min: 0.0
+        max: 1.0
+        description: Anomaly score cutoff.
+      device:
+        type: str
+        default: cuda
+        description: Torch device string.
+```
+
+An `HparamSpec` carries `type` (`int`, `float`, `bool`, `str`, `enum` or `json`), `list` (a
+repeated value of that type), `default`, `required`, `nullable`, `min`/`max` (numeric types),
+`choices` (`enum` only: strings or numbers) and `description`. The empty mapping `hparams: {}` is
+itself a declaration ("this node takes no parameters"), distinct from leaving `hparams` out
+entirely, which means no specs have been published for the node at all. A manifest whose source
+names a package index (`PackagePluginSource`) must declare `hparams` on every node entry, even as
+`{}`; a git or local manifest may still omit it.
+
+`scripts/emit_metadata.py` derives this mapping from the node's own constructor: parameter types
+from the signature's annotations (`int`, `float`, `bool`, `str`, `Path`, an `Enum`, a
+`Literal[...]` of strings or numbers, a list/sequence/tuple of one of those, or `Any`/anything
+else as `json`), defaults converted to JSON-safe values (an enum member to its value, a `Path` to
+text, a tuple to a list), and a description taken from the class's or the `__init__` method's own
+docstring (a numpy-style `Parameters`/`Attributes` section or a Google-style `Args:` section). A
+parameter whose type cannot be turned into any of the above, not even `json`, is left out of
+`hparams` and printed as "not described" when the tool runs; see
+[Keeping the catalog accurate](#keeping-the-catalog-accurate).
+
+A node class narrows what gets derived with two class attributes:
+
+```python
+class MyNode(Node):
+    HPARAM_EXCLUDE = {"internal_flag"}          # never offered as an hparam, even if inherited
+    HPARAM_SPECS = {
+        "backend": {"choices": ["cuvis", "onnx"]},   # promotes a str/int/float parameter to enum
+        "threshold": {"min": 0.0, "max": 1.0, "description": "Anomaly score cutoff."},
+    }
+```
+
+`HPARAM_EXCLUDE` is a set of parameter names (the class's own or an inherited one) to leave out of
+`hparams` entirely. `HPARAM_SPECS` refines the derived spec of a parameter the constructor already
+offers: `description`, `min`, `max` and `choices` override the derived value; `choices` on a
+`str`/`int`/`float` parameter promotes it to `enum`. Both are read when deriving specs for a
+builtin node (the gRPC catalog) and for a plugin node (`emit_metadata.py`).
 
 The `capabilities` list **is** the plugin's node catalog: the server enumerates it for the node
 palette without importing any plugin code.
@@ -222,16 +278,22 @@ an interpreter upgrade removes the uv store a composed venv borrows from).
 
 ## Keeping the catalog accurate
 
-A node entry's palette metadata (category, tags, icon, port specs) is regenerated from the live node
-classes by `scripts/emit_metadata.py`:
+A node entry's palette metadata (category, tags, icon, port specs, doc summary, `hparams`) is
+regenerated from the live node classes by `scripts/emit_metadata.py`:
 
 ```bash
 uv run python -m scripts.emit_metadata --manifest configs/plugins/adaclip.yaml
 uv run python -m scripts.emit_metadata --manifest configs/plugins/adaclip.yaml --check   # CI drift guard
+uv run python -m scripts.emit_metadata --manifest configs/plugins/adaclip.yaml --check --strict
 ```
 
-`--check` exits non-zero when the committed metadata has drifted from the live specs. `data_module`
-entries carry no palette metadata and are left untouched.
+`--check` exits non-zero when the committed metadata, `hparams` included, has drifted from the live
+specs. By default a node class that cannot be imported or derived, or a parameter that cannot be
+described as an `HparamSpec`, is skipped (or left out of `hparams`) with a warning, in both write
+and `--check` mode. `--strict` turns either into a hard failure instead, naming the class and, for
+an undescribable parameter, the parameter too: use it in release CI once every plugin's node
+classes are expected to fully introspect. `data_module` entries carry no palette metadata and are
+left untouched.
 
 ## See also
 

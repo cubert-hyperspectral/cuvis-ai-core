@@ -33,6 +33,9 @@ def _inline_node(fqcn: str) -> dict:
         "input_specs": {"x": {"dtype": "float32", "shape": [-1, -1]}},
         "output_specs": {"y": {"dtype": "float32", "shape": [-1, -1]}},
         "doc_summary": "Test node.",
+        "hparams": {
+            "threshold": {"type": "float", "default": 0.5, "min": 0.0, "max": 1.0}
+        },
     }
 
 
@@ -78,6 +81,18 @@ def test_list_available_nodes_does_not_import_plugin(tmp_path, session_manager):
     assert node.full_path == fqcn
     assert "x" in node.input_specs
     assert "y" in node.output_specs
+
+    # The manifest's declared hparams are read back through the session,
+    # without importing the plugin.
+    assert node.hparams_declared is True
+    by_name = {h.name: h for h in node.hparams}
+    assert "threshold" in by_name
+
+    import json
+
+    assert json.loads(by_name["threshold"].default_json) == 0.5
+    assert by_name["threshold"].min == 0.0
+    assert by_name["threshold"].max == 1.0
 
 
 def test_list_available_nodes_handles_malformed_catalog(tmp_path, session_manager):

@@ -26,7 +26,11 @@ from cuvis_ai_core.orchestrator.runtime_project import (
     resolve_git_tag,
     resolve_plugin_sources,
 )
-from cuvis_ai_schemas.plugin import GitPluginSource, LocalPluginSource
+from cuvis_ai_schemas.plugin import (
+    GitPluginSource,
+    LocalPluginSource,
+    PackagePluginSource,
+)
 
 PYPI_CORE = CoreSource(kind="pypi", identity="cuvis-ai-core==0.7.3")
 
@@ -210,6 +214,54 @@ def test_resolve_plugin_sources_stamps_local_provenance(tmp_path: Path):
     assert p.pyproject_sha256 == "hash_x"
     assert p.git_head == "deadbeef"
     assert p.dirty is False
+
+
+def test_resolve_plugin_sources_refuses_a_package_source():
+    config = PackagePluginSource(
+        name="closed_plugin",
+        package_name="cuvis-ai-closed-samples",
+        version="==0.1.0",
+        index="cubert-closed",
+        capabilities=[{"class_name": "closed.Node", "hparams": {}}],
+    )
+    with pytest.raises(RuntimeProjectError) as excinfo:
+        resolve_plugin_sources({"closed_plugin": config})
+    message = str(excinfo.value)
+    assert "closed_plugin" in message
+    assert "cuvis-ai-closed-samples" in message
+    assert "cubert-closed" in message
+
+
+def test_resolve_plugin_sources_leaves_git_and_local_unaffected(tmp_path: Path):
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text("[project]\nname = 'x'\n", encoding="utf-8")
+    configs = {
+        "git_plugin": GitPluginSource(
+            name="git_plugin",
+            repo="https://example.com/g.git",
+            tag="v1.0.0",
+            capabilities=[{"class_name": "g.Node"}],
+        ),
+        "local_plugin": LocalPluginSource(
+            name="local_plugin",
+            path=str(tmp_path),
+            capabilities=[{"class_name": "x.Node"}],
+        ),
+    }
+    with (
+        patch(
+            "cuvis_ai_core.orchestrator.runtime_project.resolve_git_tag",
+            return_value="a" * 40,
+        ),
+        patch(
+            "cuvis_ai_core.orchestrator.runtime_project.local_plugin_provenance",
+            return_value=("hash_x", "deadbeef", False),
+        ),
+    ):
+        resolved = resolve_plugin_sources(configs)
+    assert [p.name for p in resolved] == ["git_plugin", "local_plugin"]
+    assert isinstance(resolved[0], ResolvedGitPlugin)
+    assert isinstance(resolved[1], ResolvedLocalPlugin)
 
 
 # ---------------------------------------------------------------------------

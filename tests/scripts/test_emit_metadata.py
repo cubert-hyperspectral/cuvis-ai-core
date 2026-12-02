@@ -2,15 +2,46 @@
 
 from __future__ import annotations
 
+import importlib
+import io
+import textwrap
+import uuid
 from pathlib import Path
 
 import pytest
 import yaml
+from cuvis_ai_schemas.plugin import load_plugin_manifest
+from loguru import logger
 
-from scripts.emit_metadata import emit
+from scripts.emit_metadata import _main, emit
+
+
+@pytest.fixture
+def logged():
+    """Capture loguru output for the duration of one test.
+
+    loguru's default stderr sink binds to the stream object current at its
+    first use and keeps writing to it afterwards, so pytest's fd-level
+    ``capfd``/``capsys`` miss it once another test has already triggered that
+    first use. A dedicated sink sidesteps the whole question.
+    """
+    buffer = io.StringIO()
+    sink_id = logger.add(buffer, level="WARNING")
+    try:
+        yield buffer
+    finally:
+        logger.remove(sink_id)
+
 
 # A real, importable node class in this repo's test fixtures; emit() introspects it.
 _NODE_FQCN = "tests.fixtures.mock_nodes.MinMaxNormalizer"
+# MinMaxNormalizer(eps: float = 1e-6, use_running_stats: bool = True, **kwargs).
+_NODE_EXPECTED_HPARAMS = {
+    "eps": {"type": "float", "default": 1e-06},
+    "use_running_stats": {"type": "bool", "default": True},
+}
+# A node with no constructor parameters of its own.
+_NO_PARAM_NODE_FQCN = "tests.fixtures.mock_nodes.MockTrainablePCA"
 
 
 def _write_manifest(path: Path, capabilities: list[dict]) -> None:
@@ -115,3 +146,222 @@ def test_emit_keeps_manifest_level_extras(tmp_path: Path):
     assert doc["extras"] == ["tensorrt"]
     assert doc["package_name"] == "cuvis-ai-core"
     assert emit(manifest, check=True) is True
+
+
+# ---------------------------------------------------------------------------
+# hparams
+# ---------------------------------------------------------------------------
+def test_emit_writes_hparams_for_a_node_with_parameters(tmp_path: Path):
+    """Each parameter derive_hparam_specs returns becomes a flow-style mapping, in order."""
+    manifest = tmp_path / "m.yaml"
+    _write_manifest(manifest, [{"class_name": _NODE_FQCN}])
+
+    assert emit(manifest, check=False) is True
+
+    doc = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    hparams = doc["capabilities"][0]["hparams"]
+    assert hparams == _NODE_EXPECTED_HPARAMS
+    # Signature order: eps before use_running_stats.
+    assert list(hparams) == ["eps", "use_running_stats"]
+    # Keys that hold the HparamSpec default are left out ("list", not "is_list").
+    for spec in hparams.values():
+        assert "list" not in spec
+        assert "required" not in spec
+        assert "nullable" not in spec
+
+
+def test_emit_writes_empty_hparams_for_a_node_without_parameters(tmp_path: Path):
+    """A node whose constructor takes no parameters still gets 'hparams: {}'."""
+    manifest = tmp_path / "m.yaml"
+    _write_manifest(manifest, [{"class_name": _NO_PARAM_NODE_FQCN}])
+
+    assert emit(manifest, check=False) is True
+
+    doc = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    assert doc["capabilities"][0]["hparams"] == {}
+
+
+def test_emit_leaves_data_module_hparams_untouched(tmp_path: Path):
+    """A data_module entry never gets an hparams key, even though nodes do."""
+    manifest = tmp_path / "m.yaml"
+    dm_entry = {
+        "class_name": "cuvis_ai_dataloader.data.Cu3sDataModule",
+        "kind": "data_module",
+        "data_module_name": "cu3s",
+        "extras": ["cu3s"],
+    }
+    _write_manifest(manifest, [{"class_name": _NODE_FQCN}, dm_entry])
+
+    assert emit(manifest, check=False) is True
+
+    doc = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    dm = [c for c in doc["capabilities"] if c.get("kind") == "data_module"]
+    assert len(dm) == 1
+    assert "hparams" not in dm[0]
+
+
+def test_emit_hparams_idempotent_second_run(tmp_path: Path):
+    """A second run on an already-regenerated manifest changes nothing."""
+    manifest = tmp_path / "m.yaml"
+    _write_manifest(manifest, [{"class_name": _NODE_FQCN}])
+    emit(manifest, check=False)
+    before = manifest.read_text(encoding="utf-8")
+    assert emit(manifest, check=False) is True
+    assert manifest.read_text(encoding="utf-8") == before
+
+
+def test_emit_check_detects_hparams_drift(tmp_path: Path):
+    """A manifest whose hparams differ from the derived ones fails --check."""
+    manifest = tmp_path / "m.yaml"
+    _write_manifest(
+        manifest,
+        [
+            {
+                "class_name": _NODE_FQCN,
+                "hparams": {"eps": {"type": "float", "nullable": True}},
+            }
+        ],
+    )
+    assert emit(manifest, check=True) is False
+
+
+def test_emit_hparams_round_trip_through_load_plugin_manifest(tmp_path: Path):
+    """A manifest emit() wrote loads back with hparams equal to the derived specs."""
+    manifest = tmp_path / "m.yaml"
+    _write_manifest(manifest, [{"class_name": _NODE_FQCN}])
+    emit(manifest, check=False)
+
+    loaded = load_plugin_manifest(manifest)
+    node_entry = next(c for c in loaded.capabilities if c.class_name == _NODE_FQCN)
+
+    from cuvis_ai_core.utils.hparam_specs import derive_hparam_specs
+    from tests.fixtures.mock_nodes import MinMaxNormalizer
+
+    derived = derive_hparam_specs(MinMaxNormalizer)
+    assert node_entry.hparams == derived.specs
+
+
+def test_emit_prints_not_described_parameters(tmp_path, monkeypatch, logged):
+    """A parameter derive_hparam_specs cannot describe is printed by class."""
+    package, manifest = _make_plugin_with_bad_param(tmp_path, monkeypatch)
+    assert emit(manifest, check=False) is True
+    out = logged.getvalue()
+    assert "thing" in out
+    assert f"{package}.node.BadParamNode" in out
+
+
+def test_emit_default_mode_skips_import_failure_with_a_warning(tmp_path, logged):
+    """Without --strict, a class that fails to import is skipped, as before."""
+    manifest = tmp_path / "m.yaml"
+    _write_manifest(
+        manifest,
+        [{"class_name": _NODE_FQCN}, {"class_name": "no_such_package.node.Nope"}],
+    )
+    assert emit(manifest, check=False) is True
+    err = logged.getvalue()
+    assert "no_such_package.node.Nope" in err
+
+
+def test_emit_strict_fails_on_import_error_write_mode(tmp_path):
+    """--strict turns an import failure into a hard, non-zero-exit error."""
+    manifest = tmp_path / "m.yaml"
+    _write_manifest(
+        manifest,
+        [{"class_name": _NODE_FQCN}, {"class_name": "no_such_package.node.Nope"}],
+    )
+    with pytest.raises(RuntimeError, match="no_such_package.node.Nope"):
+        emit(manifest, check=False, strict=True)
+
+
+def test_emit_strict_fails_on_import_error_check_mode(tmp_path):
+    """--strict applies the same hard failure in --check mode."""
+    manifest = tmp_path / "m.yaml"
+    _write_manifest(
+        manifest,
+        [{"class_name": _NODE_FQCN}, {"class_name": "no_such_package.node.Nope"}],
+    )
+    with pytest.raises(RuntimeError, match="no_such_package.node.Nope"):
+        emit(manifest, check=True, strict=True)
+
+
+def test_emit_strict_fails_on_undescribable_parameter(tmp_path, monkeypatch):
+    """--strict fails when a parameter cannot be described, naming class and parameter."""
+    _, manifest = _make_plugin_with_bad_param(tmp_path, monkeypatch)
+    with pytest.raises(RuntimeError, match="thing"):
+        emit(manifest, check=False, strict=True)
+    with pytest.raises(RuntimeError, match="thing"):
+        emit(manifest, check=True, strict=True)
+
+
+def test_yaml_writer_keeps_fresh_plain_lists_inline():
+    """A plain (non-CommentedSeq) list built fresh, like a freshly introspected
+    node's ``tags``, still renders inline rather than exploding to block style.
+
+    ruamel's representer customization is a classmethod that mutates a
+    shared, class-level dict; registering the float representer before
+    ``default_flow_style`` is set defeats flow-style defaulting for every
+    plain list or dict the writer did not load from the original document.
+    """
+    from scripts.emit_metadata import _yaml
+
+    y = _yaml()
+    buf = io.StringIO()
+    y.dump({"tags": ["anomaly", "inference", "stateful"]}, buf)
+    assert buf.getvalue() == "tags: [anomaly, inference, stateful]\n"
+
+
+def test_main_strict_flag_returns_nonzero(tmp_path):
+    """The --strict CLI flag reaches emit() and fails the run with a non-zero exit."""
+    manifest = tmp_path / "m.yaml"
+    _write_manifest(manifest, [{"class_name": "no_such_package.node.Nope"}])
+    assert _main(["--manifest", str(manifest), "--strict"]) != 0
+    assert _main(["--manifest", str(manifest), "--check", "--strict"]) != 0
+
+
+# A node whose constructor has a parameter type derive_hparam_specs cannot describe.
+_BAD_PARAM_NODE_SOURCE = """
+from cuvis_ai_core.node.node import Node
+from cuvis_ai_schemas.pipeline import PortSpec
+import torch
+
+
+class _Undescribable:
+    pass
+
+
+class BadParamNode(Node):
+    INPUT_SPECS = {"data": PortSpec(dtype=torch.float32, shape=(-1,))}
+    OUTPUT_SPECS = {"out": PortSpec(dtype=torch.float32, shape=(-1,))}
+
+    def __init__(self, thing: _Undescribable, **kwargs):
+        super().__init__(thing=thing, **kwargs)
+
+    def forward(self, data, **kwargs):
+        return {"out": data}
+"""
+
+
+def _make_plugin_with_bad_param(tmp_path: Path, monkeypatch) -> tuple[str, Path]:
+    """An importable fake plugin with one node whose parameter can't be described."""
+    package = f"bparam_{uuid.uuid4().hex[:8]}"
+    root = tmp_path / package
+    root.mkdir()
+    (root / "__init__.py").write_text("", encoding="utf-8")
+    (root / "node.py").write_text(
+        textwrap.dedent(_BAD_PARAM_NODE_SOURCE), encoding="utf-8"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    importlib.invalidate_caches()
+    manifest = tmp_path / f"{package}.yaml"
+    manifest.write_text(
+        yaml.safe_dump(
+            {
+                "name": package,
+                "path": f"./{package}",
+                "capabilities": [{"class_name": f"{package}.node.BadParamNode"}],
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    return package, manifest

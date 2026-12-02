@@ -2,11 +2,14 @@
 
 A plugin manifest's ``capabilities`` list *is* its node catalog: every
 item carries an FQCN ``class_name`` plus, for nodes, optional palette
-metadata (port specs, category, tags, icon, doc summary). This tool
-imports every node class named in ``capabilities`` and rewrites each
-node entry with freshly introspected metadata, in place, preserving the
-manifest's comments and structure via a ruamel round-trip. ``data_module``
-entries carry no palette metadata and are left untouched.
+metadata (port specs, category, tags, icon, doc summary, and the
+constructor parameters as ``hparams``). This tool imports every node class
+named in ``capabilities`` and rewrites each node entry with freshly
+introspected metadata, in place, preserving the manifest's comments and
+structure via a ruamel round-trip. A node without parameters still gets
+``hparams: {}``, since the empty mapping is itself the declaration that the
+node takes none. ``data_module`` entries carry no palette metadata and are
+left untouched.
 
 It also projects the plugin's model-weight declarations into the manifest's
 ``weights:`` block: the ``WEIGHTS`` tuple of ``<package>.weights`` (the import
@@ -19,8 +22,11 @@ nodes do not have. A plugin without a weights module leaves ``weights`` alone.
 One yaml file is one plugin (a bare manifest: ``name`` + source +
 ``capabilities``), so there is no plugin selector. Release CI runs this
 once a tag is cut; the ``--check`` mode is the drift guard (non-zero exit
-when the committed metadata no longer matches the live node specs or the
-live weight declarations).
+when the committed metadata, including ``hparams``, no longer matches the
+live node specs or the live weight declarations). By default a class that
+fails to import or derive, or a parameter ``derive_hparam_specs`` cannot
+describe, is skipped with a warning; ``--strict`` turns either into a hard
+failure instead, in both write and check mode.
 
 Usage::
 
@@ -29,8 +35,9 @@ Usage::
 
 CI guard (in the plugin repo's release workflow)::
 
-    uv run python -m scripts.emit_metadata --manifest ... --check
-    # non-zero exit → the committed metadata has drifted from the live specs
+    uv run python -m scripts.emit_metadata --manifest ... --check --strict
+    # non-zero exit: the committed metadata has drifted from the live specs,
+    # or a node class / parameter could not be fully introspected
 """
 
 from __future__ import annotations
@@ -49,11 +56,12 @@ import torch
 from loguru import logger
 from ruamel.yaml import YAML
 
-from cuvis_ai_core.utils.hparam_specs import doc_summary_for
+from cuvis_ai_core.utils.hparam_specs import derive_hparam_specs, doc_summary_for
 from cuvis_ai_core.utils.icon_helpers import get_node_icon
 from cuvis_ai_schemas.enums import NodeCategory
 from cuvis_ai_schemas.pipeline import PortSpec
 from cuvis_ai_schemas.plugin import (
+    HparamSpec,
     NodePortSpec,
     PluginCapabilityEntry,
     PluginWeightEntry,
@@ -186,7 +194,30 @@ def _import_class(fqcn: str) -> type:
     return cls
 
 
-def _entry_from_class(fqcn: str, node_class: type) -> PluginCapabilityEntry:
+def _hparams_for(fqcn: str, node_class: type, *, strict: bool) -> dict[str, HparamSpec]:
+    """A node's constructor parameters as ``HparamSpec`` entries.
+
+    Prints the parameters ``derive_hparam_specs`` could not describe, if any.
+    Under ``strict`` an undescribable parameter fails the run instead; without
+    it the parameter is silently left out of ``hparams`` (same as today's
+    import-failure skip-and-warn).
+    """
+    derived = derive_hparam_specs(node_class)
+    if derived.not_described:
+        names = ", ".join(derived.not_described)
+        if strict:
+            raise RuntimeError(
+                f"{fqcn}: parameter(s) {names} could not be described as hparams"
+            )
+        logger.warning(
+            f"{fqcn}: parameter(s) {names} could not be described as hparams"
+        )
+    return derived.specs
+
+
+def _entry_from_class(
+    fqcn: str, node_class: type, *, strict: bool = False
+) -> PluginCapabilityEntry:
     """Introspect an already imported node class into its capability entry."""
     short_name = node_class.__name__
     category = _category_for(node_class, short_name)
@@ -198,6 +229,7 @@ def _entry_from_class(fqcn: str, node_class: type) -> PluginCapabilityEntry:
         input_specs=_specs_map_to_node(getattr(node_class, "INPUT_SPECS", {})),
         output_specs=_specs_map_to_node(getattr(node_class, "OUTPUT_SPECS", {})),
         doc_summary=doc_summary_for(node_class),
+        hparams=_hparams_for(fqcn, node_class, strict=strict),
     )
 
 
@@ -212,6 +244,36 @@ def _is_node_entry(item: Any) -> bool:
     return (kind or "node") == "node"
 
 
+# Fields of an HparamSpec that the manifest omits when they hold the HparamSpec
+# default; HparamSpec fills them back in on load, so --check compares equal models.
+# "type" is never a default (it is required), so it is always written.
+_HPARAM_DEFAULTS: dict[str, Any] = {
+    "list": False,
+    "default": None,
+    "required": False,
+    "nullable": False,
+    "min": None,
+    "max": None,
+    "choices": [],
+    "description": "",
+}
+
+
+def _hparam_spec_to_manifest_dict(spec: HparamSpec) -> dict[str, Any]:
+    """Turn one ``HparamSpec`` into its manifest mapping, dropping fields at their default."""
+    full = spec.model_dump(by_alias=True)
+    return {
+        key: value
+        for key, value in full.items()
+        if key not in _HPARAM_DEFAULTS or value != _HPARAM_DEFAULTS[key]
+    }
+
+
+def _hparams_to_manifest_dict(hparams: dict[str, HparamSpec]) -> dict[str, dict]:
+    """Turn a node's ``hparams`` mapping into its manifest form, signature order kept."""
+    return {name: _hparam_spec_to_manifest_dict(spec) for name, spec in hparams.items()}
+
+
 def _entry_to_manifest_dict(entry: PluginCapabilityEntry) -> dict:
     """Capability entry → manifest 'capabilities' dict, dropping empty/default fields.
 
@@ -219,6 +281,9 @@ def _entry_to_manifest_dict(entry: PluginCapabilityEntry) -> dict:
     carries information, so minimal nodes stay terse and rich nodes stay
     complete. The dropped defaults round-trip back to the same model
     (``PluginCapabilityEntry`` fills them), so ``--check`` stays exact.
+    ``hparams`` is the one exception: even a node without parameters writes
+    ``hparams: {}``, since the empty mapping itself ("no parameters") is the
+    information a package-source manifest must declare.
     """
 
     def _drop_default_variadic(specs: dict) -> dict:
@@ -245,6 +310,7 @@ def _entry_to_manifest_dict(entry: PluginCapabilityEntry) -> dict:
         out["output_specs"] = _drop_default_variadic(full["output_specs"])
     if full.get("doc_summary"):
         out["doc_summary"] = full["doc_summary"]
+    out["hparams"] = _hparams_to_manifest_dict(entry.hparams or {})
     return out
 
 
@@ -331,7 +397,14 @@ def _constructor_params(node_classes: Iterable[type]) -> set[str]:
 def _check_weight_references(
     entries: Iterable[PluginWeightEntry], params: set[str], module_name: str
 ) -> None:
-    """Every selector / explicit-path hyper-parameter must exist on some node class."""
+    """Every selector / explicit-path hyper-parameter must exist on some node class.
+
+    ``PluginWeightEntry.explicit_path_hparams`` is a weight-selection list of
+    bare parameter names (which hyper-parameter bypasses the model cache for a
+    given weight); it is unrelated to the node-level ``hparams`` mapping this
+    module derives and writes, which fully describes every constructor
+    parameter as an ``HparamSpec``.
+    """
     for entry in entries:
         referenced = list(entry.explicit_path_hparams)
         if entry.selected_by is not None:
@@ -369,34 +442,77 @@ def _describe_weight_drift(
     return "; ".join(notes) or "no difference"
 
 
+def _yaml1_1_safe_float(value: float) -> str:
+    """``repr(value)``, with a decimal point forced into a dot-less exponent mantissa.
+
+    YAML 1.1 (PyYAML's loader, and every other reader of these manifests) only
+    recognises scientific notation as a float when the mantissa has a decimal
+    point: ``1.0e-06`` round-trips, ``1e-06`` reloads as the string ``'1e-06'``.
+    Python's own ``repr`` omits that dot (``repr(1e-6) == '1e-06'``), so an
+    hparam default such as ``MinMaxNormalizer``'s ``eps=1e-6`` would otherwise
+    come back out of the manifest as text instead of a float.
+    """
+    text = repr(value)
+    for marker in ("e", "E"):
+        if marker in text:
+            mantissa, _, exponent = text.partition(marker)
+            if "." not in mantissa:
+                mantissa += ".0"
+            return f"{mantissa}{marker}{exponent}"
+    return text
+
+
+def _represent_float(representer: Any, data: float) -> Any:
+    """ruamel float representer using :func:`_yaml1_1_safe_float`."""
+    return representer.represent_scalar(
+        "tag:yaml.org,2002:float", _yaml1_1_safe_float(data)
+    )
+
+
 def _yaml() -> YAML:
     """Build the ruamel ``YAML`` writer: quotes kept, leaf lists inline, block maps."""
     y = YAML()
     y.preserve_quotes = True
     # None = leaf (scalar-only) collections like `shape` / `tags` render inline
     # (`shape: [-1, -1, -1, 3]`); maps and the capability list stay block-style.
+    # Set before add_representer: ruamel's representer registration mutates a
+    # shared, class-level dict, and doing that first defeats flow-style
+    # defaulting for every plain list or dict the writer builds fresh (as
+    # opposed to one loaded from the original document).
     y.default_flow_style = None
+    y.representer.add_representer(float, _represent_float)
     y.width = 1_000_000  # never line-wrap long scalars (e.g. icon_svg)
     y.indent(mapping=2, sequence=2, offset=0)
     return y
 
 
 def emit(
-    manifest_path: Path, *, check: bool = False, weights_module: str | None = None
+    manifest_path: Path,
+    *,
+    check: bool = False,
+    weights_module: str | None = None,
+    strict: bool = False,
 ) -> bool:
     """Regenerate (or, with ``check``, verify) a manifest's node metadata and weights.
 
     Reads each node entry's ``class_name`` (FQCN) from the bare manifest's
     ``capabilities`` list, imports the class, and rewrites the entry with
-    freshly introspected palette metadata, preserving the manifest's
-    comments + structure. ``data_module`` entries are left untouched. Then
-    projects the plugin's ``WEIGHTS`` declarations (``weights_module``, or the
-    ``<package>.weights`` convention) into the ``weights:`` block, after
-    checking that every selector and explicit-path hyper-parameter exists on
-    one of the imported node classes; a plugin without a weights module
-    leaves the block untouched. Returns True on success (or, in check mode,
-    when the committed metadata is already in sync); False when ``check``
-    finds drift in either block.
+    freshly introspected palette metadata plus its constructor parameters as
+    ``hparams`` (an empty mapping for a node without parameters), preserving
+    the manifest's comments + structure. ``data_module`` entries are left
+    untouched. Then projects the plugin's ``WEIGHTS`` declarations
+    (``weights_module``, or the ``<package>.weights`` convention) into the
+    ``weights:`` block, after checking that every selector and explicit-path
+    hyper-parameter exists on one of the imported node classes; a plugin
+    without a weights module leaves the block untouched. Returns True on
+    success (or, in check mode, when the committed metadata is already in
+    sync); False when ``check`` finds drift in either block.
+
+    Without ``strict``, a node class that fails to import, or a parameter
+    ``derive_hparam_specs`` cannot describe, is skipped (or dropped from
+    ``hparams``) with a warning, in both write and check mode. With
+    ``strict``, either failure raises instead, naming the class and, for an
+    undescribable parameter, the parameter too.
     """
     yaml_rt = _yaml()
     doc = yaml_rt.load(manifest_path.read_text(encoding="utf-8"))
@@ -418,8 +534,19 @@ def emit(
             )
         try:
             node_classes[fqcn] = _import_class(fqcn)
-            fresh_by_fqcn[fqcn] = _entry_from_class(fqcn, node_classes[fqcn])
         except Exception as exc:
+            if strict:
+                raise RuntimeError(f"{fqcn}: {type(exc).__name__}: {exc}") from exc
+            failures.append((fqcn, f"{type(exc).__name__}: {exc}"))
+            logger.error(f"Skipping '{fqcn}': {exc}")
+            continue
+        try:
+            fresh_by_fqcn[fqcn] = _entry_from_class(
+                fqcn, node_classes[fqcn], strict=strict
+            )
+        except Exception as exc:
+            if strict:
+                raise  # already names fqcn and the undescribable parameter(s)
             failures.append((fqcn, f"{type(exc).__name__}: {exc}"))
             logger.error(f"Skipping '{fqcn}': {exc}")
 
@@ -530,10 +657,25 @@ def _main(argv: list[str] | None = None) -> int:
             "<import root of the first capability>.weights)."
         ),
     )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help=(
+            "Fail the run (non-zero exit) on a class that cannot be imported or "
+            "derived, or a parameter that cannot be described as an hparam, in both "
+            "write and check mode. Without this flag such a class or parameter is "
+            "skipped with a warning."
+        ),
+    )
     args = parser.parse_args(argv)
 
     try:
-        ok = emit(args.manifest, check=args.check, weights_module=args.weights_module)
+        ok = emit(
+            args.manifest,
+            check=args.check,
+            weights_module=args.weights_module,
+            strict=args.strict,
+        )
     except (KeyError, ValueError, TypeError, RuntimeError) as exc:
         logger.error(f"Emit failed: {exc}")
         return 1

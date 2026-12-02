@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import inspect
 import json
 import os
@@ -21,16 +22,20 @@ from cuvis_ai_core.orchestrator.plugin_capabilities import (
     PluginCapabilityEntry,
     load_capabilities,
 )
+from cuvis_ai_core.orchestrator.runtime_project import package_source_refusal
+from cuvis_ai_core.utils.hparam_specs import derive_hparam_specs, doc_summary_for
 from cuvis_ai_core.utils.icon_helpers import get_node_icon
 from cuvis_ai_core.utils.node_registry import NodeRegistry
 from cuvis_ai_schemas.plugin import (
     GitPluginSource,
     LocalPluginSource,
+    PackagePluginSource,
     PluginManifest,
     parse_plugin_manifest,
 )
 from cuvis_ai_schemas.enums import NodeCategory, NodeTag
 from cuvis_ai_schemas.grpc.conversions import (
+    hparam_spec_to_proto,
     node_category_to_proto,
     node_tag_to_proto,
 )
@@ -166,6 +171,29 @@ def _extract_node_metadata(
     return node_category_to_proto(category), tag_ints, icon_svg
 
 
+@functools.lru_cache(maxsize=None)
+def _derive_builtin_hparams(
+    node_class: type,
+) -> tuple[cuvis_ai_pb2.HparamSpec, ...]:
+    """Derive and convert one builtin class's hparam specs, cached per class.
+
+    Raises on a derivation failure; the caller decides how to answer a
+    broken class (``hparams_declared=False``, no hparams, node still
+    listed). A name ``derive_hparam_specs`` could not describe is logged at
+    debug level and otherwise ignored: the parameters it could describe
+    still make it onto the wire.
+    """
+    derived = derive_hparam_specs(node_class)
+    if derived.not_described:
+        logger.debug(
+            f"Could not derive hparam specs for parameters "
+            f"{derived.not_described} of '{node_class.__name__}'"
+        )
+    return tuple(
+        hparam_spec_to_proto(name, spec) for name, spec in derived.specs.items()
+    )
+
+
 def _catalog_port_spec_to_proto(
     port_name: str, spec: NodePortSpec
 ) -> cuvis_ai_pb2.PortSpec:
@@ -231,6 +259,15 @@ def _catalog_entry_to_node_info(
     # (full_path) and the short display name derived from it.
     fqcn = entry.class_name
     short_name = fqcn.rpartition(".")[-1] or fqcn
+    # entry.hparams is None when the manifest never declared parameters, and
+    # an empty mapping when it declared "no parameters" explicitly; only the
+    # former leaves hparams_declared false.
+    hparams_declared = entry.hparams is not None
+    hparams = (
+        [hparam_spec_to_proto(name, spec) for name, spec in entry.hparams.items()]
+        if entry.hparams
+        else []
+    )
     return cuvis_ai_pb2.NodeInfo(
         class_name=short_name,
         full_path=fqcn,
@@ -241,15 +278,27 @@ def _catalog_entry_to_node_info(
         icon_svg=icon_svg_bytes,
         category=proto_category,
         tags=tag_ints,
+        doc_summary=entry.doc_summary,
+        hparams=hparams,
+        hparams_declared=hparams_declared,
     )
 
 
 def _plugin_info(name: str, config: dict) -> cuvis_ai_pb2.PluginInfo:
     """Build the ``PluginInfo`` message for one registered plugin manifest."""
+    if "index" in config or "version" in config:
+        plugin_type = "package"
+        source = config.get("index", "")
+    elif "repo" in config:
+        plugin_type = "git"
+        source = config.get("repo", "")
+    else:
+        plugin_type = "local"
+        source = config.get("path", "")
     return cuvis_ai_pb2.PluginInfo(
         name=name,
-        type="git" if "repo" in config else "local",
-        source=config.get("repo") or config.get("path", ""),
+        type=plugin_type,
+        source=source,
         tag=config.get("tag", ""),
         capabilities=[n["class_name"] for n in config.get("capabilities", [])],
     )
@@ -360,6 +409,11 @@ class PluginService:
         except Exception as e:
             logger.error(f"Failed to register plugin '{plugin_name}' in catalog: {e}")
             return cuvis_ai_pb2.LoadPluginResponse(error=f"{plugin_name}: {e}")
+
+        if isinstance(manifest, PackagePluginSource):
+            msg = package_source_refusal(manifest)
+            logger.error(f"Refused plugin manifest: {msg}")
+            return cuvis_ai_pb2.LoadPluginResponse(error=msg)
 
         if (
             isinstance(manifest, LocalPluginSource)
@@ -493,6 +547,24 @@ class PluginService:
                 node_class, class_name=class_name
             )
 
+            if node_class is not None:
+                doc_summary = doc_summary_for(node_class)
+                try:
+                    hparams = _derive_builtin_hparams(node_class)
+                    hparams_declared = True
+                except Exception as e:
+                    logger.warning(
+                        f"Failed to derive hparam specs for builtin node "
+                        f"'{class_name}': {e}",
+                        exc_info=True,
+                    )
+                    hparams = ()
+                    hparams_declared = False
+            else:
+                doc_summary = ""
+                hparams = ()
+                hparams_declared = False
+
             nodes.append(
                 cuvis_ai_pb2.NodeInfo(
                     class_name=class_name,
@@ -504,6 +576,9 @@ class PluginService:
                     icon_svg=icon_svg,
                     category=category,
                     tags=tags,
+                    doc_summary=doc_summary,
+                    hparams=hparams,
+                    hparams_declared=hparams_declared,
                 )
             )
 
