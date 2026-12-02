@@ -243,4 +243,7 @@
   `callbacks.ema_weight_averaging` keeps needing a compatible config shape across the swap.
 - **Context:** `cuvis_ai_core/training/weight_averaging.py` (the module docstring carries the
   same gap list); `pytorch_lightning.callbacks.weight_averaging.EMAWeightAveraging`.
-- **Depends on / blocked by:** the upstream Lightning work that closes the gaps above.
+- **Depends on / blocked by:** the upstream Lightning work that closes the gaps above:
+  Lightning-AI/pytorch-lightning#22310 (the epoch-end order) and
+  Lightning-AI/pytorch-lightning#22311 (trainable-only copy, decay warm-up, validating on the
+  live weights), then a Lightning release with the fixes.

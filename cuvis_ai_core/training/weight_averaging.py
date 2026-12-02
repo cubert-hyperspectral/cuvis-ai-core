@@ -8,7 +8,7 @@ only accumulates gradients leaves the weights, and so the average, alone) and, w
 ``n``-th update computes ``average = average * d + live * (1 - d)`` with
 ``d = decay * (1 - exp(-n / tau))`` (``d = decay`` for ``tau == 0``); the first update
 copies the live weights. This is the update of ``torch.optim.swa_utils.AveragedModel``
-with ``use_buffers=True`` and the decay rule of RF-DETR's and timm's model EMA.
+with ``use_buffers=True`` and the decay rule of RF-DETR's and Ultralytics' model EMA.
 
 With ``evaluate_with: averaged`` (the default) validation and test run on the average
 (swapped in for the pass, the live weights restored after it), so the logged metrics and
@@ -38,8 +38,10 @@ average into ``state_dict`` and the live weights under ``current_model_state``; 
 defers the epoch-end update as described above, where the built-in applies it in
 ``on_train_epoch_end``, before ``ModelCheckpoint`` saves, so with
 ``update_starting_at_epoch`` set an epoch-end checkpoint of the built-in holds an average
-one update past the one that was validated. Once the built-in closes these gaps, core
-switches to it and this module goes (tracked in ``TODOS.md``).
+one update past the one that was validated. The gaps are filed upstream as
+https://github.com/Lightning-AI/pytorch-lightning/issues/22310 (the epoch-end order) and
+https://github.com/Lightning-AI/pytorch-lightning/issues/22311 (the other three). Once the
+built-in closes them, core switches to it and this module goes (tracked in ``TODOS.md``).
 """
 
 from __future__ import annotations
