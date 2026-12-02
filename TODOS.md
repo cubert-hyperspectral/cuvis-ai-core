@@ -221,3 +221,29 @@
 - **Context:** `cuvis_ai_core/pipeline/export.py` (the sidecar format); `NodeTag.ONNX` in
   cuvis-ai-schemas.
 - **Depends on / blocked by:** the AI Runtime requirements.
+
+## Switch to Lightning's EMAWeightAveraging once it has parity
+
+- **What:** `EMAWeightAveragingCallback` (`cuvis_ai_core/training/weight_averaging.py`) is our
+  own `Callback`, kept instead of Lightning's built-in `EMAWeightAveraging`. Once the built-in
+  closes the gaps below, every pipeline switches to it and this module, its config field and its
+  tests go.
+- **Why:** The built-in differs from ours in five ways today: it deep-copies the whole module
+  through `AveragedModel` (frozen backbones included) where we average trainable parameters and
+  float buffers only; it has no decay warm-up without a custom `avg_fn`; it always validates and
+  finally applies the average, where we offer `evaluate_with: live`; it writes the average into
+  `checkpoint["state_dict"]` and the live weights under `current_model_state`, where we keep the
+  live weights in `state_dict` and the average in the callback's own checkpoint state; and it
+  applies the epoch-end update in `on_train_epoch_end`, before `ModelCheckpoint` saves, so with
+  `update_starting_at_epoch` set its epoch-end checkpoints hold an average one update past the
+  validated one, where ours defers that update to the next epoch's start.
+- **Pros:** One maintained callback instead of a parallel one; no module to keep in step with
+  Lightning's own `Callback` lifecycle hooks as they change across releases.
+- **Cons:** A schemas and a core release once the switch happens, and every trainrun that reads
+  `callbacks.ema_weight_averaging` keeps needing a compatible config shape across the swap.
+- **Context:** `cuvis_ai_core/training/weight_averaging.py` (the module docstring carries the
+  same gap list); `pytorch_lightning.callbacks.weight_averaging.EMAWeightAveraging`.
+- **Depends on / blocked by:** the upstream Lightning work that closes the gaps above:
+  Lightning-AI/pytorch-lightning#22310 (the epoch-end order) and
+  Lightning-AI/pytorch-lightning#22311 (trainable-only copy, decay warm-up, validating on the
+  live weights), then a Lightning release with the fixes.
