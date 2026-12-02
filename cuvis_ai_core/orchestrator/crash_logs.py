@@ -39,6 +39,8 @@ CRASH_LOGS_DIRNAME = ".crash_logs"
 
 _MARKER_NAME = "crash_info.txt"
 _MAX_CRASH_DIRS = 5
+# Folders one session may get within one second before the store gives up.
+_MAX_SAME_SECOND_DIRS = 100
 
 # One preserved directory per crashed child, keyed by session id and the
 # child's endpoint. Two callers race for a crashed child (the failing RPC
@@ -119,30 +121,80 @@ def _copy_child_logs(
         files = [p for p in candidates if p.exists()]
         if not files:
             return None
-        destination = (
-            crash_dir_root() / f"{time.strftime('%Y%m%d-%H%M%S')}-{session_id}"
+        destination = _new_crash_dir(
+            crash_dir_root(), time.strftime("%Y%m%d-%H%M%S"), session_id
         )
-        destination.mkdir(parents=True, exist_ok=True)
-        copied = 0
+        # Content and timestamps are copied in two steps (copy2 may do both in one native
+        # call that fails halfway): a complete content copy counts, failed timestamps
+        # do not matter, and a copy cut off midway is kept as the only evidence left.
+        complete = 0
+        partial = 0
         for log_file in files:
+            target = destination / log_file.name
             try:
-                shutil.copy2(log_file, destination / log_file.name)
-                copied += 1
+                shutil.copyfile(log_file, target)
             except OSError as exc:
                 logger.warning(f"Could not preserve {log_file}: {exc}")
+                if _has_content(target):
+                    partial += 1
+                continue
+            complete += 1
+            try:
+                shutil.copystat(log_file, target)
+            except OSError:
+                pass
+        if not complete and not partial:
+            # Nothing to keep, and the next attempt gets a folder of its own: an empty one
+            # left here would count against the store and push real crashes out.
+            shutil.rmtree(destination, ignore_errors=True)
+            return None
         code_text = format_exit_code(exit_code) if exit_code is not None else "unknown"
         marker = (
             f"session_id: {session_id}\n"
             f"exit_code: {code_text}\n"
             f"endpoint: {endpoint or 'unknown'}\n"
             f"preserved_at: {time.strftime('%Y-%m-%dT%H:%M:%S')}\n"
+            f"copy: {'complete' if complete == len(files) else 'incomplete'}"
+            f" ({complete} of {len(files)} files whole)\n"
         )
-        (destination / _MARKER_NAME).write_text(marker, encoding="utf-8")
+        try:
+            (destination / _MARKER_NAME).write_text(marker, encoding="utf-8")
+        except OSError as exc:
+            # The logs are kept and recorded either way; an unrecorded folder would be
+            # copied again by every later attempt.
+            logger.warning(f"Could not write {_MARKER_NAME} in {destination}: {exc}")
         _prune_crash_dirs(destination.parent)
-        return destination if copied else None
+        return destination
     except Exception as exc:
         logger.warning(f"Could not preserve child logs for {session_id}: {exc}")
         return None
+
+
+def _has_content(copy: Path) -> bool:
+    """Whether a failed copy left a file with at least one byte in it."""
+    try:
+        return copy.is_file() and copy.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _new_crash_dir(root: Path, stamp: str, session_id: str) -> Path:
+    """Create ``<stamp>-<session_id>``, or ``<stamp>-<n>-<session_id>`` when that exists.
+
+    The name is precise to the second, and two children of one session can die in the
+    same second; each gets a folder of its own instead of overwriting the other's logs.
+    Raises ``FileExistsError`` once ``_MAX_SAME_SECOND_DIRS`` names are taken.
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    name = f"{stamp}-{session_id}"
+    for attempt in range(2, _MAX_SAME_SECOND_DIRS + 2):
+        destination = root / name
+        try:
+            destination.mkdir()
+            return destination
+        except FileExistsError:
+            name = f"{stamp}-{attempt}-{session_id}"
+    raise FileExistsError(f"{_MAX_SAME_SECOND_DIRS} crash folders of {stamp} taken")
 
 
 def _prune_crash_dirs(root: Path) -> None:

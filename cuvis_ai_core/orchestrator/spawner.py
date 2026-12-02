@@ -576,6 +576,7 @@ class LocalChildRuntimeSpawner(ChildRuntimeSpawner):
         )
         started = time.monotonic()
         deadline = started + timeout_s
+        refused: PermissionError | None = None
         while time.monotonic() < deadline:
             if process.poll() is not None:
                 stderr = _read_stderr_log(stderr_log)
@@ -584,7 +585,16 @@ class LocalChildRuntimeSpawner(ChildRuntimeSpawner):
                     f"(returncode={process.returncode}). stderr:\n{stderr}"
                 )
             if endpoint_file.exists():
-                text = endpoint_file.read_text(encoding="utf-8").strip()
+                try:
+                    text = endpoint_file.read_text(encoding="utf-8").strip()
+                    refused = None
+                except PermissionError as exc:
+                    # Windows refuses the open in the instant the child moves the file
+                    # into place (a sharing violation); the next poll reads it.
+                    if refused is None:
+                        logger.debug(f"Endpoint file read refused, retrying: {exc}")
+                    refused = exc
+                    text = ""
                 if text:
                     logger.info(
                         "Child runtime reported its endpoint after "
@@ -593,6 +603,11 @@ class LocalChildRuntimeSpawner(ChildRuntimeSpawner):
                     return text
             time.sleep(_ENDPOINT_POLL_INTERVAL_SECONDS)
         process.terminate()
+        if refused is not None:
+            raise SpawnError(
+                f"Child runtime wrote its endpoint file, but reading it was refused "
+                f"until the {timeout_s}s deadline: {refused}"
+            )
         raise SpawnError(f"Child runtime did not write endpoint within {timeout_s}s.")
 
     def _wait_for_health(self, handle: ChildHandle) -> None:
