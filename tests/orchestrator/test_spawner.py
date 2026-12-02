@@ -138,6 +138,64 @@ def test_spawn_boots_child_and_health_checks_ok(fake_venv: Path, declared_paths)
     assert handle.process.poll() is not None
 
 
+def test_spawned_child_answers_only_its_parent(fake_venv: Path, declared_paths):
+    """The child checks a per-spawn token; another local process without it is refused."""
+    handle = LocalChildRuntimeSpawner().spawn(
+        fake_venv,
+        cwd=declared_paths.output_dir,
+        declared_paths=declared_paths,
+    )
+    stranger = ChildHandle(endpoint=handle.endpoint, process=handle.process)
+    try:
+        assert handle.token
+        with pytest.raises(grpc.RpcError) as refused:
+            stranger.stub().HealthCheck(cuvis_ai_pb2.HealthCheckRequest(), timeout=5.0)
+        assert refused.value.code() == grpc.StatusCode.UNAUTHENTICATED
+
+        response = handle.stub().HealthCheck(
+            cuvis_ai_pb2.HealthCheckRequest(), timeout=5.0
+        )
+        assert (
+            response.status == cuvis_ai_pb2.HealthCheckResponse.SERVING_STATUS_SERVING
+        )
+    finally:
+        stranger._close_channel()
+        handle.terminate(grace_s=2.0)
+
+
+def test_child_env_carries_its_own_token_and_never_the_servers(
+    fake_venv: Path, declared_paths, monkeypatch
+):
+    monkeypatch.setenv("CUVIS_GRPC_TOKEN", "server-token")
+    monkeypatch.setenv("CUVIS_RUNTIME_TOKEN", "stale-token-from-somewhere")
+
+    env = LocalChildRuntimeSpawner()._build_child_env(
+        venv_path=fake_venv,
+        declared_paths=declared_paths,
+        request_gpu=False,
+        runtime_token="child-token",
+    )
+
+    assert "CUVIS_GRPC_TOKEN" not in env
+    assert env["CUVIS_RUNTIME_TOKEN"] == "child-token"
+
+
+def test_child_env_keeps_the_allowed_roots(
+    fake_venv: Path, declared_paths, monkeypatch
+):
+    # The child checks the trainrun files it reads against the same roots as the server.
+    monkeypatch.setenv("CUVIS_ALLOWED_ROOTS", "/data/runs")
+
+    env = LocalChildRuntimeSpawner()._build_child_env(
+        venv_path=fake_venv,
+        declared_paths=declared_paths,
+        request_gpu=False,
+        runtime_token="child-token",
+    )
+
+    assert env["CUVIS_ALLOWED_ROOTS"] == "/data/runs"
+
+
 def test_spawn_curates_env_no_secret_passthrough(
     fake_venv: Path, declared_paths, monkeypatch
 ):
@@ -237,6 +295,75 @@ def test_spawn_endpoint_polling_surfaces_child_death(
             cwd=declared_paths.output_dir,
             declared_paths=declared_paths,
         )
+
+
+class _LiveProcess:
+    """A process stand-in that stays alive while the endpoint is polled."""
+
+    returncode = None
+
+    def poll(self):
+        return None
+
+
+def test_endpoint_poll_retries_a_read_refused_while_the_child_renames_the_file(
+    tmp_path: Path, monkeypatch
+):
+    """On Windows, opening the endpoint file in the instant the child moves it into place
+    fails with a sharing violation (PermissionError); that is "not yet", not a failed spawn."""
+    endpoint_file = tmp_path / "endpoint.txt"
+    endpoint_file.write_text("127.0.0.1:50999", encoding="utf-8")
+    real_read_text = Path.read_text
+    refusals = []
+
+    def read_text_refused_once(self, *args, **kwargs):
+        if self == endpoint_file and not refusals:
+            refusals.append(self)
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text_refused_once)
+    monkeypatch.setattr(
+        "cuvis_ai_core.orchestrator.spawner._ENDPOINT_POLL_INTERVAL_SECONDS", 0.0
+    )
+
+    endpoint = LocalChildRuntimeSpawner()._wait_for_endpoint(
+        endpoint_file, _LiveProcess()
+    )
+
+    assert endpoint == "127.0.0.1:50999"
+    assert refusals == [endpoint_file]
+
+
+def test_endpoint_poll_names_a_read_that_stays_refused_when_it_times_out(
+    tmp_path: Path, monkeypatch
+):
+    """A refusal that never clears is a permissions problem, not a slow runtime: the
+    timeout says so instead of reporting only that nothing was written."""
+    endpoint_file = tmp_path / "endpoint.txt"
+    endpoint_file.write_text("127.0.0.1:50999", encoding="utf-8")
+    real_read_text = Path.read_text
+
+    def read_text_always_refused(self, *args, **kwargs):
+        if self == endpoint_file:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text_always_refused)
+    monkeypatch.setattr(
+        "cuvis_ai_core.orchestrator.spawner._ENDPOINT_POLL_TIMEOUT_SECONDS", 0.2
+    )
+    monkeypatch.setattr(
+        "cuvis_ai_core.orchestrator.spawner._ENDPOINT_POLL_INTERVAL_SECONDS", 0.01
+    )
+    monkeypatch.delenv("CUVIS_RUNTIME_ENDPOINT_TIMEOUT_SECONDS", raising=False)
+
+    class _Terminable(_LiveProcess):
+        def terminate(self):
+            pass
+
+    with pytest.raises(SpawnError, match="refused.*Permission denied"):
+        LocalChildRuntimeSpawner()._wait_for_endpoint(endpoint_file, _Terminable())
 
 
 # ---------------------------------------------------------------------------

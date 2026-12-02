@@ -29,6 +29,10 @@ This is the central concept and the biggest difference from older versions:
    **`LoadPlugin` is a prerequisite of `LoadPipeline`**: a pipeline naming a plugin that was never
    registered fails with `FAILED_PRECONDITION`. **Install/import failures surface at `LoadPipeline`,
    not `LoadPlugin`.**
+3. When the server runs with `CUVIS_PLUGINS_DIR`, `LoadPlugin` registers only a plugin whose
+   manifest lies in that directory with the same source (repo and tag, or local path), and it
+   registers the copy from disk. Any other manifest answers `PERMISSION_DENIED`. See
+   [server_security.md](server_security.md).
 
 This split keeps the server process clean: a plugin's dependencies are never installed into the
 server's own environment, so conflicting plugin dependencies cannot corrupt the server.
@@ -339,9 +343,10 @@ external kill) fails the in-flight `Train` / `Inference` / pipeline RPC with `IN
 raw transport error. The dead handle stays attached to the session; re-issue `LoadPipeline` or
 `RestoreTrainRun` to spawn a fresh child, or close the session. On session close, a child that
 exited on its own with a nonzero code has its `child.stdout.log` / `child.stderr.log` preserved
-under `<cache root>/.crash_logs/<timestamp>-<session-id>/` (override the location with
+under `<cache root>/.crash_logs/<timestamp>-<session-id>/` (`<timestamp>-2-<session-id>/` and so on
+for another child of the session that died in the same second; override the location with
 `CUVIS_RUNTIME_CRASH_DIR`; the store keeps the newest five crashes) together with a
-`crash_info.txt` naming the exit code — the session's scratch tree itself is still deleted.
+`crash_info.txt` naming the exit code and whether every log was copied whole — the session's scratch tree itself is still deleted.
 
 **A pipeline whose plugins the session's child was not composed for replaces the child.** A
 `LoadPipeline` (or `RestoreTrainRun`) whose plugins are a subset of the child's, manifest for
