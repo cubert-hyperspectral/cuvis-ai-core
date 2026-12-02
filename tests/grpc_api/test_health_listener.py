@@ -36,9 +36,19 @@ def test_the_health_port_answers_without_a_token(listener):
     assert (serving, stopping) == (SERVING, NOT_SERVING)
 
 
+def _own_connection(endpoint: str) -> grpc.Channel:
+    # Channels to one target share a connection by default; a local subchannel pool gives this
+    # channel its own, so the per-connection stream limit does not apply across them.
+    return grpc.insecure_channel(
+        endpoint, options=[("grpc.use_local_subchannel_pool", 1)]
+    )
+
+
 def test_a_check_whose_request_never_arrives_holds_up_nothing(listener):
     # A unary handler waits in its worker thread for the request; the health port has two
-    # workers, so three withheld requests would starve a probe if it waited.
+    # workers, so three withheld requests would starve a probe if it waited. Each withheld call
+    # and the probe get a connection of their own: one connection carries at most two streams
+    # (max_concurrent_streams), which is a separate limit from the workers tested here.
     _, endpoint = listener
     release = threading.Event()
 
@@ -46,18 +56,24 @@ def test_a_check_whose_request_never_arrives_holds_up_nothing(listener):
         release.wait(30)
         yield b""
 
-    with grpc.insecure_channel(endpoint) as channel:
-        stalled_call = channel.stream_unary(
-            CHECK, response_deserializer=health_pb2.HealthCheckResponse.FromString
-        )
+    channels = [_own_connection(endpoint) for _ in range(4)]
+    try:
+        stalled = [
+            channel.stream_unary(
+                CHECK, response_deserializer=health_pb2.HealthCheckResponse.FromString
+            ).future(withheld(), timeout=30)
+            for channel in channels[:3]
+        ]
         try:
-            stalled = [stalled_call.future(withheld(), timeout=30) for _ in range(3)]
-            probe = health_pb2_grpc.HealthStub(channel).Check(
+            probe = health_pb2_grpc.HealthStub(channels[3]).Check(
                 health_pb2.HealthCheckRequest(), timeout=2
             )
             answers = [call.result(timeout=5).status for call in stalled]
         finally:
             release.set()
+    finally:
+        for channel in channels:
+            channel.close()
 
     assert probe.status == SERVING
     assert answers == [SERVING] * 3
