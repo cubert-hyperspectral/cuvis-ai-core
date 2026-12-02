@@ -122,6 +122,11 @@ only when that folder holds one of the same name with the same source: the same 
 the same local `path`. The server registers its own copy, so a client cannot add capabilities or
 change where the code comes from.
 
+The check trusts the folder, so keep it writable by the server account only, together with the
+Python environment the server and its runtimes run from. On a machine shared by several accounts, a
+plugins directory or environment that other accounts can write lets them choose the code the server
+runs, with the rights of the account that started it.
+
 ## Remote use
 
 An address other than loopback in `GRPC_BIND_HOST` starts only with both a token and TLS:
@@ -189,6 +194,9 @@ unpickled. Lightning checkpoints given to `GradientTrainer.validate` and `test` 
 
 - A registered plugin runs with the rights of the server account. There is no sandbox; the plugins
   directory decides which plugins can run at all.
+- Folders other accounts can write. The server cannot tell a file the launcher placed from one
+  another account placed. The plugins directory, the roots and the server's Python environment have
+  to be writable by the server account only; the server does not check their permissions.
 - Plugins load their own pretrained weights in their own code, and some of them unpickle those files
   in full. The checkpoint loading described above does not apply there.
 - `CUVIS_ALLOWED_ROOTS` covers the path fields of the API, the trainrun file and the pipeline it
