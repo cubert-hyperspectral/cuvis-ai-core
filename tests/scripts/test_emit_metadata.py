@@ -433,6 +433,40 @@ def test_emit_strict_fails_on_undescribable_parameter(tmp_path, monkeypatch):
         emit(manifest, check=True, strict=True)
 
 
+# A node whose HPARAM_SPECS names a parameter its constructor does not take.
+_WRONG_DECLARATION_NODE_SOURCE = """
+from cuvis_ai_core.node.node import Node
+from cuvis_ai_schemas.pipeline import PortSpec
+import torch
+
+
+class WrongDeclarationNode(Node):
+    INPUT_SPECS = {"data": PortSpec(dtype=torch.float32, shape=(-1,))}
+    OUTPUT_SPECS = {"out": PortSpec(dtype=torch.float32, shape=(-1,))}
+    HPARAM_SPECS = {"treshold": {"min": 0.0}}
+
+    def __init__(self, threshold: float = 0.5, **kwargs):
+        super().__init__(threshold=threshold, **kwargs)
+
+    def forward(self, data, **kwargs):
+        return {"out": data}
+"""
+
+
+@pytest.mark.parametrize("check", [False, True])
+def test_emit_fails_on_a_wrong_declaration_without_strict(tmp_path, monkeypatch, check):
+    """A misspelt ``HPARAM_SPECS`` name is the class's own mistake, not a missing dependency."""
+    _, manifest = _make_plugin(
+        tmp_path, monkeypatch, _WRONG_DECLARATION_NODE_SOURCE, "WrongDeclarationNode"
+    )
+    doc = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    doc["capabilities"].append({"class_name": _NODE_FQCN})
+    manifest.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="WrongDeclarationNode.*treshold"):
+        emit(manifest, check=check)
+
+
 def test_yaml_writer_keeps_fresh_plain_lists_inline():
     """A plain (non-CommentedSeq) list built fresh, like a freshly introspected
     node's ``tags``, still renders inline rather than exploding to block style.

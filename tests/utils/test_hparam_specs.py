@@ -15,6 +15,7 @@ from cuvis_ai_schemas.plugin import HparamSpec
 
 from cuvis_ai_core.utils.hparam_specs import (
     DerivedHparams,
+    HparamDeclarationError,
     derive_hparam_specs,
     doc_summary_for,
 )
@@ -364,18 +365,6 @@ class WalkSub(WalkMid):
 
     def __init__(self, sub_only: int = 0, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-
-
-class PositionalFix(WalkBase):
-    """Fixes a base parameter by position instead of keyword.
-
-    Args:
-        p_only: Only this class declares it.
-    """
-
-    def __init__(self, p_only: int = 0, *args: Any, **kwargs: Any) -> None:
-        # Positional form: 100 maps onto WalkBase's first parameter, base_a.
-        super().__init__(100, **kwargs)
 
 
 class KwargsOnlySub(WalkBase):
@@ -837,18 +826,6 @@ def test_base_class_walk_subclass_wins_and_inherits():
     )
 
 
-def test_positional_super_call_excludes_base_param():
-    derived = derive_hparam_specs(PositionalFix)
-    # base_a is fixed positionally (100) and excluded; base_b is still inherited.
-    assert set(derived.specs) == {"p_only", "base_b"}
-    assert derived.specs["p_only"] == HparamSpec(
-        type="int", default=0, description="Only this class declares it."
-    )
-    assert derived.specs["base_b"] == HparamSpec(
-        type="int", default=2, description="Always inherited."
-    )
-
-
 def test_kwargs_only_subclass_contributes_nothing_new():
     derived = derive_hparam_specs(KwargsOnlySub)
     assert set(derived.specs) == {"base_a", "base_b"}
@@ -860,42 +837,6 @@ def test_kwargs_only_subclass_contributes_nothing_new():
     assert derived.specs["base_b"] == HparamSpec(
         type="int", default=2, description="Always inherited."
     )
-
-
-class BareBaseKeywordFix(WalkBase):
-    """Fixes a base parameter via the bare Base.__init__(self, ...) spelling (keyword).
-
-    Args:
-        mid_only: Only this class declares it.
-    """
-
-    def __init__(self, mid_only: int = 9, **kwargs: Any) -> None:
-        WalkBase.__init__(self, base_a=100, **kwargs)
-
-
-class BareBasePositionalFix(WalkBase):
-    """Fixes a base parameter via the bare Base.__init__(self, ...) spelling (positional).
-
-    Args:
-        p_only: Only this class declares it.
-    """
-
-    def __init__(self, p_only: int = 0, **kwargs: Any) -> None:
-        # Positional form: 100 maps onto WalkBase's first parameter, base_a;
-        # "self" is skipped before the positional offset is applied.
-        WalkBase.__init__(self, 100, **kwargs)
-
-
-def test_bare_base_init_keyword_form_excludes_fixed_param():
-    derived = derive_hparam_specs(BareBaseKeywordFix)
-    assert set(derived.specs) == {"mid_only", "base_b"}
-    assert "base_a" not in derived.specs
-
-
-def test_bare_base_init_positional_form_excludes_fixed_param():
-    derived = derive_hparam_specs(BareBasePositionalFix)
-    assert set(derived.specs) == {"p_only", "base_b"}
-    assert "base_a" not in derived.specs
 
 
 def test_stops_after_base_with_no_kwargs():
@@ -1030,17 +971,34 @@ def test_dropped_by_explicit_super_fix_with_hparam_specs_entry():
 
 
 def test_unknown_spec_name_raises():
-    with pytest.raises(ValueError, match="nope"):
+    with pytest.raises(HparamDeclarationError, match="nope"):
         derive_hparam_specs(UnknownSpecName)
 
 
+def test_unknown_exclude_name_raises():
+    """A misspelt name would leave the parameter it was meant to hide on offer."""
+
+    class MisspeltExclude(_StopBase):
+        HPARAM_EXCLUDE = ("hiden",)
+
+        def __init__(self, hidden: int = 1, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+
+    with pytest.raises(HparamDeclarationError, match="HPARAM_EXCLUDE names 'hiden'"):
+        derive_hparam_specs(MisspeltExclude)
+
+
+def test_declaration_error_is_a_value_error():
+    assert issubclass(HparamDeclarationError, ValueError)
+
+
 def test_unknown_spec_key_raises():
-    with pytest.raises(ValueError, match="bogus_key"):
+    with pytest.raises(HparamDeclarationError, match="bogus_key"):
         derive_hparam_specs(UnknownSpecKey)
 
 
 def test_choices_override_on_bool_raises():
-    with pytest.raises(ValueError, match="'bool'"):
+    with pytest.raises(HparamDeclarationError, match="'bool'"):
         derive_hparam_specs(OverrideChoicesOnBool)
 
 
@@ -1104,27 +1062,6 @@ class DeepLeafKeyword(DeepMid):
         super().__init__(deep_a=100, **kwargs)
 
 
-class SharedNameBase(_StopBase):
-    """Declares a name the class above it declares too."""
-
-    def __init__(self, shared: int = 1, deep_b: int = 2, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-
-
-class SharedNameMid(SharedNameBase):
-    """Takes ``shared`` for itself and does not pass it on."""
-
-    def __init__(self, shared: int = 5, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-
-
-class SharedNameLeafPositional(SharedNameMid):
-    """Fixes ``shared`` of the next class by position."""
-
-    def __init__(self, leaf_only: int = 0, **kwargs: Any) -> None:
-        super().__init__(7, **kwargs)
-
-
 def _spec_defaults(derived: DerivedHparams) -> dict[str, Any]:
     """What a client writes for a node it adds: every default its specs name."""
     return {name: spec.default for name, spec in derived.specs.items()}
@@ -1135,12 +1072,6 @@ def test_keyword_fixed_two_classes_up_is_not_offered():
     assert list(derived.specs) == ["leaf_only", "mid_only", "deep_b"]
     # A second value for deep_a would reach DeepBase next to the fixed one.
     DeepLeafKeyword(**_spec_defaults(derived))
-
-
-def test_positionally_fixed_name_is_not_offered_from_a_later_base():
-    derived = derive_hparam_specs(SharedNameLeafPositional)
-    assert list(derived.specs) == ["leaf_only", "deep_b"]
-    SharedNameLeafPositional(**_spec_defaults(derived))
 
 
 class RepeatBase(_StopBase):
@@ -1225,35 +1156,13 @@ def test_positional_only_parameter_is_not_described():
 
 
 # ---------------------------------------------------------------------------
-# What a call to a constructor further down binds
+# The one call that is read: super().__init__(...) with keywords and **kwargs
 # ---------------------------------------------------------------------------
 class ThreeNames(_StopBase):
     """Three parameters a subclass can bind in its own call."""
 
     def __init__(self, a: int = 1, b: int = 2, c: int = 3, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-
-
-def test_starred_tuple_in_the_call_binds_one_name_per_item():
-    class StarredTuple(ThreeNames):
-        def __init__(self, own: int = 0, **kwargs: Any) -> None:
-            super().__init__(*(10, 20), **kwargs)
-
-    derived = derive_hparam_specs(StarredTuple)
-    assert list(derived.specs) == ["own", "c"]
-    StarredTuple(**_spec_defaults(derived))
-
-
-def test_argument_behind_a_star_of_unknown_length_binds_every_later_name():
-    """Where ``100`` lands depends on ``extra``, so none of the names is safe to offer."""
-
-    class UnknownStar(ThreeNames):
-        def __init__(self, extra: list = (), **kwargs: Any) -> None:
-            super().__init__(*extra, 100, **kwargs)
-
-    derived = derive_hparam_specs(UnknownStar)
-    assert list(derived.specs) == ["extra"]
-    UnknownStar(**_spec_defaults(derived))
 
 
 def test_own_var_positional_passed_on_binds_nothing():
@@ -1264,6 +1173,7 @@ def test_own_var_positional_passed_on_binds_nothing():
             super().__init__(*args, **kwargs)
 
     derived = derive_hparam_specs(PassesArgsOn)
+    assert derived.not_described == ()
     assert list(derived.specs) == ["own", "a", "b", "c"]
     PassesArgsOn(**_spec_defaults(derived))
 
@@ -1276,95 +1186,6 @@ def test_keywords_unpacked_from_a_written_out_mapping_are_bound():
     derived = derive_hparam_specs(UnpackedMapping)
     assert list(derived.specs) == ["own", "c"]
     UnpackedMapping(**_spec_defaults(derived))
-
-
-class NamedLeft(_StopBase):
-    """The nearer of two bases."""
-
-    def __init__(self, a: int = 1, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-
-
-class NamedRight(_StopBase):
-    """The farther of two bases."""
-
-    def __init__(self, b: int = 2, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-
-
-class CallsFartherBaseByName(NamedLeft, NamedRight):
-    """Calls the farther base by name, with a positional argument."""
-
-    def __init__(self, own: int = 0, **kwargs: Any) -> None:
-        NamedLeft.__init__(self, **kwargs)
-        NamedRight.__init__(self, 20)
-
-
-def test_base_called_by_name_binds_that_class_parameter():
-    derived = derive_hparam_specs(CallsFartherBaseByName)
-    assert list(derived.specs) == ["own", "a"]
-    CallsFartherBaseByName(**_spec_defaults(derived))
-
-
-class _Helper:
-    """No class of any chain: calling its ``__init__`` binds nothing."""
-
-    def __init__(self, a: int = 0) -> None:
-        self.a = a
-
-
-def test_init_call_on_an_object_that_is_no_base_binds_nothing():
-    class CallsHelper(ThreeNames):
-        def __init__(self, own: int = 0, **kwargs: Any) -> None:
-            helper = _Helper()
-            helper.__init__(a=5)
-            super().__init__(**kwargs)
-
-    derived = derive_hparam_specs(CallsHelper)
-    assert list(derived.specs) == ["own", "a", "b", "c"]
-
-
-class ForwardsArgs(ThreeNames):
-    """Takes nothing itself and passes ``*args`` on."""
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-
-
-def test_forwarded_var_positional_holds_what_a_class_above_passes():
-    """Only the entry point is built from keywords; a class above may pass positions."""
-
-    class PassesPosition(ForwardsArgs):
-        def __init__(self, own: int = 0, **kwargs: Any) -> None:
-            super().__init__(10, **kwargs)
-
-    derived = derive_hparam_specs(PassesPosition)
-    assert list(derived.specs) == ["own"]
-    PassesPosition(**_spec_defaults(derived))
-
-
-class InheritsThreeNames(ThreeNames):
-    """Defines no constructor: a call on it reaches the one of ``ThreeNames``."""
-
-
-def test_base_called_by_name_that_inherits_its_constructor():
-    class CallsInheriting(InheritsThreeNames):
-        def __init__(self, own: int = 0, **kwargs: Any) -> None:
-            InheritsThreeNames.__init__(self, a=10, **kwargs)
-
-    derived = derive_hparam_specs(CallsInheriting)
-    assert list(derived.specs) == ["own", "b", "c"]
-    CallsInheriting(**_spec_defaults(derived))
-
-
-def test_star_inside_a_starred_tuple_makes_its_length_unknown():
-    class NestedStar(ThreeNames):
-        def __init__(self, dims: list = (20, 30), **kwargs: Any) -> None:
-            super().__init__(*(10, *dims), **kwargs)
-
-    derived = derive_hparam_specs(NestedStar)
-    assert list(derived.specs) == ["dims"]
-    NestedStar(**_spec_defaults(derived))
 
 
 def test_mapping_unpacked_inside_a_written_out_mapping_binds_its_keys():
@@ -1387,70 +1208,6 @@ def test_receiver_is_left_out_whatever_it_is_called():
     assert derived.specs == {"x": HparamSpec(type="int", default=1)}
 
 
-# ---------------------------------------------------------------------------
-# Where the source of a call does not decide a name, the name is reported
-# ---------------------------------------------------------------------------
-
-
-class RequiredPair(_StopBase):
-    """Two required parameters a class above may bind by position."""
-
-    def __init__(self, a: int, b: int, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-
-
-class ForwardsToRequiredPair(RequiredPair):
-    """Takes nothing itself and passes ``*args`` on."""
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-
-
-def test_positions_of_unknown_number_are_reported_not_guessed():
-    """How many values ``*args`` holds is not in this constructor's source."""
-
-    class PassesOnePosition(ForwardsToRequiredPair):
-        def __init__(self, own: int = 0, **kwargs: Any) -> None:
-            super().__init__(10, **kwargs)
-
-    derived = derive_hparam_specs(PassesOnePosition)
-    assert list(derived.specs) == ["own"]
-    # ``b`` is still required: leaving it out without a word would publish a
-    # node nobody can build, and --strict could not see it.
-    assert derived.not_described == ("a", "b")
-
-
-class SkippedMid(_StopBase):
-    """The class a two-argument ``super`` jumps over."""
-
-    def __init__(self, a: int = 1, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-
-
-class BehindSkippedMid(_StopBase):
-    """The class such a call reaches."""
-
-    def __init__(self, b: int = 2, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-
-
-class _SkipChain(SkippedMid, BehindSkippedMid):
-    """Orders the two classes: ``SkippedMid`` first, ``BehindSkippedMid`` behind it."""
-
-
-def test_two_argument_super_reaches_the_constructor_behind_its_anchor():
-    class JumpsOverMid(_SkipChain):
-        def __init__(self, own: int = 0, **kwargs: Any) -> None:
-            super(SkippedMid, self).__init__(10, **kwargs)
-
-    derived = derive_hparam_specs(JumpsOverMid)
-    # 10 lands on ``b`` of the class behind the anchor; the constructor that
-    # declares ``a`` never runs, so ``a`` is reported instead of offered.
-    assert list(derived.specs) == ["own"]
-    assert derived.not_described == ("a",)
-    JumpsOverMid(**_spec_defaults(derived))
-
-
 def test_two_argument_super_on_the_own_class_is_a_plain_super_call():
     class OwnAnchor(ThreeNames):
         def __init__(self, own: int = 0, **kwargs: Any) -> None:
@@ -1460,59 +1217,6 @@ def test_two_argument_super_on_the_own_class_is_a_plain_super_call():
     assert derived.not_described == ()
     assert list(derived.specs) == ["own", "b", "c"]
     OwnAnchor(**_spec_defaults(derived))
-
-
-class SharedNear(_StopBase):
-    """The nearer base: ``shared`` is required here."""
-
-    def __init__(self, shared: int, **kwargs: Any) -> None:
-        self.near_shared = shared
-
-
-class SharedFar(_StopBase):
-    """The farther base declares the same name with a default."""
-
-    def __init__(self, shared: int = 2, **kwargs: Any) -> None:
-        self.far_shared = shared
-
-
-def test_name_bound_in_a_call_on_a_farther_base_stays_free_on_the_nearer_one():
-    class BindsFartherOnly(SharedNear, SharedFar):
-        def __init__(self, own: int = 0, **kwargs: Any) -> None:
-            SharedNear.__init__(self, **kwargs)
-            SharedFar.__init__(self, shared=20)
-
-    derived = derive_hparam_specs(BindsFartherOnly)
-    assert derived.not_described == ()
-    assert derived.specs == {
-        "own": HparamSpec(type="int", default=0),
-        "shared": HparamSpec(type="int", required=True),
-    }
-    node = BindsFartherOnly(shared=3)
-    assert (node.near_shared, node.far_shared) == (3, 20)
-
-
-def test_name_bound_in_a_call_that_also_forwards_kwargs_is_offered_nowhere():
-    """A second value for it would reach that same call through ``**kwargs``."""
-
-    class BindsAndForwards(SharedNear, SharedFar):
-        def __init__(self, own: int = 0, **kwargs: Any) -> None:
-            SharedFar.__init__(self, shared=20, **kwargs)
-
-    derived = derive_hparam_specs(BindsAndForwards)
-    assert "shared" not in derived.specs
-
-
-def test_constructor_no_call_reaches_is_reported_not_offered():
-    class CallsFartherOnly(NamedLeft, NamedRight):
-        def __init__(self, own: int = 0, **kwargs: Any) -> None:
-            NamedRight.__init__(self, **kwargs)
-
-    derived = derive_hparam_specs(CallsFartherOnly)
-    # NamedLeft.__init__ never runs, so nothing can set its ``a``.
-    assert list(derived.specs) == ["own", "b"]
-    assert derived.not_described == ("a",)
-    CallsFartherOnly(**_spec_defaults(derived))
 
 
 def test_base_call_inside_a_nested_class_is_not_the_constructors_own():
@@ -1539,6 +1243,30 @@ def test_base_call_inside_a_nested_class_is_not_the_constructors_own():
     }
 
 
+# ---------------------------------------------------------------------------
+# Every other way to reach a base constructor is reported, never read
+# ---------------------------------------------------------------------------
+class _Helper:
+    """No class of any chain."""
+
+    def __init__(self, a: int = 0) -> None:
+        self.a = a
+
+
+class RequiredPair(_StopBase):
+    """Two required parameters."""
+
+    def __init__(self, a: int, b: int, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+class ForwardsToRequiredPair(RequiredPair):
+    """Takes nothing itself and passes ``*args`` on."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+
+
 class RequiresWidthFar(_StopBase):
     """Requires ``width``."""
 
@@ -1547,25 +1275,123 @@ class RequiresWidthFar(_StopBase):
 
 
 class FixesWidthMid(RequiresWidthFar):
-    """Binds ``width`` itself."""
+    """Binds ``width`` itself and passes the rest on."""
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(width=8, **kwargs)
 
 
-def test_call_of_a_constructor_no_call_reaches_binds_nothing():
-    class JumpsOverTheBinder(FixesWidthMid):
-        def __init__(self, own: int = 0, **kwargs: Any) -> None:
-            super(FixesWidthMid, self).__init__(**kwargs)
+class KeepsWidthMid(RequiresWidthFar):
+    """Binds ``width`` itself and passes nothing on."""
 
-    derived = derive_hparam_specs(JumpsOverTheBinder)
-    # FixesWidthMid.__init__ never runs, so nobody binds width: the caller has to.
-    assert derived.not_described == ()
-    assert derived.specs == {
-        "own": HparamSpec(type="int", default=0),
-        "width": HparamSpec(type="int", required=True),
-    }
-    JumpsOverTheBinder(width=4)
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(width=8)
+
+
+class PassesAPosition(ThreeNames):
+    def __init__(self, own: int = 0, **kwargs: Any) -> None:
+        super().__init__(10, **kwargs)
+
+
+class PassesAPositionTwoClassesUp(ForwardsToRequiredPair):
+    """``b`` stays required: leaving it out without a word would publish a node nobody can build."""
+
+    def __init__(self, own: int = 0, **kwargs: Any) -> None:
+        super().__init__(10, **kwargs)
+
+
+class PassesAStarredTuple(ThreeNames):
+    def __init__(self, own: int = 0, **kwargs: Any) -> None:
+        super().__init__(*(10, 20), **kwargs)
+
+
+class PassesAnotherStar(ThreeNames):
+    def __init__(self, own: list = (), **kwargs: Any) -> None:
+        super().__init__(*own, **kwargs)
+
+
+class CallsItsBaseByName(ThreeNames):
+    def __init__(self, own: int = 0, **kwargs: Any) -> None:
+        ThreeNames.__init__(self, a=10, **kwargs)
+
+
+class CallsItsBaseWithAStarredReceiver(ThreeNames):
+    def __init__(self, own: int = 0, **kwargs: Any) -> None:
+        ThreeNames.__init__(*(self, 8), **kwargs)
+
+
+class CallsTwoBasesByName(KeepsWidthMid):
+    """The second call still needs ``width`` from the caller."""
+
+    def __init__(self, own: int = 0, **kwargs: Any) -> None:
+        KeepsWidthMid.__init__(self, **kwargs)
+        RequiresWidthFar.__init__(self, **kwargs)
+
+
+class AnchorsSuperOnAnotherClass(FixesWidthMid):
+    """Jumps over the class that binds ``width``."""
+
+    def __init__(self, own: int = 0, **kwargs: Any) -> None:
+        super(FixesWidthMid, self).__init__(**kwargs)
+
+
+class GivesSuperAnotherReceiver(ThreeNames):
+    def __init__(self, own: int = 0, **kwargs: Any) -> None:
+        other = self
+        super(GivesSuperAnotherReceiver, other).__init__(a=10, **kwargs)
+
+
+class KeepsTheConstructorUnderAnotherName(ThreeNames):
+    def __init__(self, own: int = 0, **kwargs: Any) -> None:
+        init = ThreeNames.__init__
+        init(self, a=8, **kwargs)
+
+
+class CallsAnotherObjectsConstructor(ThreeNames):
+    def __init__(self, own: int = 0, **kwargs: Any) -> None:
+        _Helper().__init__(a=5)
+        super().__init__(**kwargs)
+
+
+def _calls_through_an_alias_from_outside() -> type:
+    alias = ThreeNames
+
+    class CallsThroughAnAlias(ThreeNames):
+        def __init__(self, own: int = 0, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            alias.__init__(self, a=8, **kwargs)
+
+    return CallsThroughAnAlias
+
+
+@pytest.mark.parametrize(
+    ("node_class", "reported"),
+    [
+        (PassesAPosition, ("a", "b", "c")),
+        (PassesAPositionTwoClassesUp, ("a", "b")),
+        (PassesAStarredTuple, ("a", "b", "c")),
+        (PassesAnotherStar, ("a", "b", "c")),
+        (CallsItsBaseByName, ("a", "b", "c")),
+        (CallsItsBaseWithAStarredReceiver, ("a", "b", "c")),
+        (CallsTwoBasesByName, ("width",)),
+        (AnchorsSuperOnAnotherClass, ("width",)),
+        (GivesSuperAnotherReceiver, ("a", "b", "c")),
+        (KeepsTheConstructorUnderAnotherName, ("a", "b", "c")),
+        (CallsAnotherObjectsConstructor, ("a", "b", "c")),
+        (_calls_through_an_alias_from_outside(), ("a", "b", "c")),
+    ],
+    ids=lambda value: getattr(value, "__name__", None),
+)
+def test_any_other_way_to_reach_a_base_constructor_is_reported(node_class, reported):
+    """One call form is read. What any other form passes behind the class is not guessed."""
+    derived = derive_hparam_specs(node_class)
+    assert list(derived.specs) == ["own"]
+    assert derived.not_described == reported
+
+
+# ---------------------------------------------------------------------------
+# Where the source of the call does not decide a name, the name is reported
+# ---------------------------------------------------------------------------
 
 
 def test_calls_that_disagree_about_a_name_report_it():
@@ -1630,26 +1456,26 @@ def test_own_kwargs_spread_inside_a_written_out_mapping_are_passed_on():
     SpreadsOwnKwargs(**_spec_defaults(derived))
 
 
-def test_written_name_that_fits_two_classes_of_the_chain_is_not_guessed():
-    class Twin(_StopBase):
+def test_two_argument_super_is_matched_by_the_class_not_by_its_name():
+    """Two classes of one chain may share a name; only the constructor's own class counts."""
+
+    class Twin(ThreeNames):
         def __init__(self, far: int = 1, **kwargs: Any) -> None:
             super().__init__(**kwargs)
 
     far_twin = Twin
 
     class Twin(far_twin):
-        def __init__(self, near: int = 2, **kwargs: Any) -> None:
-            super().__init__(**kwargs)
-
-    class CallsATwin(Twin):
         def __init__(self, own: int = 0, **kwargs: Any) -> None:
-            Twin.__init__(self, near=5, **kwargs)
+            super(Twin, self).__init__(a=10, **kwargs)
 
-    derived = derive_hparam_specs(CallsATwin)
-    # Both classes behind are called Twin, and the name is a local one this
-    # module cannot look up: which constructor the call reaches stays open.
+    near_twin = Twin
+    Twin = far_twin  # the written name now stands for the class behind
+
+    derived = derive_hparam_specs(near_twin)
+    # The call jumps over the far twin's constructor, so ``far`` never arrives.
     assert list(derived.specs) == ["own"]
-    assert derived.not_described == ("near", "far")
+    assert derived.not_described == ("far", "a", "b", "c")
 
 
 def test_constructor_without_readable_source_reports_what_lies_behind_it():
@@ -1679,9 +1505,30 @@ def test_decorator_that_hides_the_constructor_reports_what_lies_behind_it():
             super().__init__(**kwargs)
 
     derived = derive_hparam_specs(Decorated)
-    # The wrapper shows neither the constructor's parameters nor its base call.
+    # The wrapper shows neither the constructor's parameters nor its base call:
+    # what lies behind is reported, and ``own`` is not seen at all.
     assert derived.specs == {}
     assert derived.not_described == ("base_a", "base_b")
+
+
+def test_decorator_that_keeps_the_signature_is_read_through():
+    import functools
+
+    def keeping_wrapper(function: Any) -> Any:
+        @functools.wraps(function)
+        def wrapper(*args: Any, **kwargs: Any) -> None:
+            return function(*args, **kwargs)
+
+        return wrapper
+
+    class Decorated(WalkBase):
+        @keeping_wrapper
+        def __init__(self, own: int = 0, **kwargs: Any) -> None:
+            super().__init__(base_a=3, **kwargs)
+
+    derived = derive_hparam_specs(Decorated)
+    assert derived.not_described == ()
+    assert list(derived.specs) == ["own", "base_b"]
 
 
 # ---------------------------------------------------------------------------

@@ -26,7 +26,9 @@ when the committed metadata, including ``hparams``, no longer matches the
 live node specs or the live weight declarations). By default a class that
 fails to import or derive, or a parameter ``derive_hparam_specs`` cannot
 describe, is skipped with a warning; ``--strict`` turns either into a hard
-failure instead, in both write and check mode.
+failure instead, in both write and check mode. A class whose ``HPARAM_SPECS``
+or ``HPARAM_EXCLUDE`` names a parameter its constructors do not take fails
+the run in every mode.
 
 Usage::
 
@@ -59,7 +61,11 @@ from loguru import logger
 from ruamel.yaml import YAML
 from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 
-from cuvis_ai_core.utils.hparam_specs import derive_hparam_specs, doc_summary_for
+from cuvis_ai_core.utils.hparam_specs import (
+    HparamDeclarationError,
+    derive_hparam_specs,
+    doc_summary_for,
+)
 from cuvis_ai_core.utils.icon_helpers import get_node_icon
 from cuvis_ai_schemas.enums import NodeCategory
 from cuvis_ai_schemas.pipeline import PortSpec
@@ -558,7 +564,9 @@ def emit(
     ``derive_hparam_specs`` cannot describe, is skipped (or dropped from
     ``hparams``) with a warning, in both write and check mode. With
     ``strict``, either failure raises instead, naming the class and, for an
-    undescribable parameter, the parameter too.
+    undescribable parameter, the parameter too. A class whose ``HPARAM_SPECS``
+    or ``HPARAM_EXCLUDE`` is wrong (``HparamDeclarationError``) fails the run
+    in every mode: it is a mistake in the class, not a missing dependency.
     """
     yaml_rt = _yaml()
     text = manifest_path.read_text(encoding="utf-8")
@@ -591,6 +599,9 @@ def emit(
             fresh_by_fqcn[fqcn] = _entry_from_class(
                 fqcn, node_classes[fqcn], strict=strict
             )
+        except HparamDeclarationError as exc:
+            # The class's own mistake, whatever is installed: never skipped.
+            raise RuntimeError(f"{fqcn}: {exc}") from exc
         except Exception as exc:
             if strict:
                 raise  # already names fqcn and the undescribable parameter(s)
