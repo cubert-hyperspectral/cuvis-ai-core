@@ -16,7 +16,11 @@ the best-checkpoint choice are the average's; at the end of training the average
 the live weights, and ``GradientTrainer.load_best_checkpoint`` applies the average saved
 with the best checkpoint. With ``evaluate_with: live`` everything runs on the live weights
 and the average is only kept in the checkpoints
-(``EMAWeightAveragingCallback.state_dict``).
+(``EMAWeightAveragingCallback.state_dict``). The in-memory average ends with the fit
+(``teardown``): a later ``validate()`` or ``test()`` on the same trainer scores the module
+as the post-fit step left it, and a ``ckpt_path`` brings that checkpoint's own average
+back. The averaged set is the trainable tensors when the fit starts; a parameter frozen
+later keeps its average, one made trainable later keeps its live value.
 
 The epoch-end update is deferred: ``on_train_epoch_end`` only marks it pending for the
 epoch that just ended, and the next ``on_train_epoch_start`` (or ``on_train_end`` for the
@@ -69,10 +73,24 @@ def tensors_to_average(module: torch.nn.Module) -> dict[str, torch.Tensor]:
     return tensors
 
 
+def _named_tensors(module: torch.nn.Module) -> dict[str, torch.Tensor]:
+    """Every parameter and floating-point buffer of ``module`` by name, frozen or not.
+
+    The lookup for tensors that are already averaged: a parameter frozen after the
+    average started (``Node.freeze``), or frozen in a model rebuilt for evaluation,
+    keeps its average.
+    """
+    tensors: dict[str, torch.Tensor] = dict(module.named_parameters())
+    tensors.update(
+        {name: b for name, b in module.named_buffers() if b.is_floating_point()}
+    )
+    return tensors
+
+
 @torch.no_grad()
 def copy_into(module: torch.nn.Module, values: dict[str, torch.Tensor]) -> list[str]:
     """Copy ``values`` into the matching tensors of ``module``; returns the missing names."""
-    targets = tensors_to_average(module)
+    targets = _named_tensors(module)
     missing = [name for name in values if name not in targets]
     for name, value in values.items():
         target = targets.get(name)
@@ -124,16 +142,20 @@ class EMAWeightAveragingCallback(Callback):
     def _consume_resumed_state(self, pl_module: LightningModule) -> None:
         """Apply a resumed checkpoint's average to the tensors both sides know.
 
-        Averaged names the module lacks are dropped. A tensor the saved average does not
-        cover (a parameter made trainable after the checkpoint was written) starts its
-        average from the live value, as on a fresh fit. Both cases are logged.
+        Averaged names the module lacks are dropped; a parameter that is frozen now keeps
+        its saved average. A trainable tensor the saved average does not cover (a
+        parameter made trainable after the checkpoint was written) starts its average
+        from the live value, as on a fresh fit. Both gaps are logged. The average takes
+        the live tensor's device and dtype, so a run resumed at another precision keeps
+        averaging.
         """
         resumed = self._resumed_state
         if resumed is None:
             return
+        named = _named_tensors(pl_module)
         live = tensors_to_average(pl_module)
         resumed_averaged = resumed["averaged"]
-        missing = [name for name in resumed_averaged if name not in live]
+        missing = [name for name in resumed_averaged if name not in named]
         if missing:
             logger.warning(
                 f"The resumed weight average names {len(missing)} tensors the model "
@@ -147,9 +169,9 @@ class EMAWeightAveragingCallback(Callback):
                 "from the live weights."
             )
         self.averaged = {
-            name: value.to(live[name].device).clone()
+            name: value.to(device=named[name].device, dtype=named[name].dtype).clone()
             for name, value in resumed_averaged.items()
-            if name in live
+            if name in named
         }
         self.averaged.update({name: live[name].detach().clone() for name in uncovered})
         self.updates = int(resumed["updates"])
@@ -283,11 +305,30 @@ class EMAWeightAveragingCallback(Callback):
         """
         self._swap_out(pl_module)
 
+    def teardown(
+        self, trainer: Trainer, pl_module: LightningModule, stage: str
+    ) -> None:
+        """Drop the in-memory average once a fit is over.
+
+        ``on_train_end`` has applied it by then (``evaluate_with: averaged``), and the
+        post-fit step may have restored and calibrated the best checkpoint, so a later
+        ``validate()`` or ``test()`` on the same trainer scores that module instead of
+        swapping the last epoch's average back in. It also frees the average's copy on
+        the training device, which Lightning does not move off it with the module. A
+        checkpoint passed as ``ckpt_path`` brings its own average back.
+        """
+        if stage != TrainerFn.FITTING:
+            return
+        self._swap_out(pl_module)
+        self.averaged = {}
+        self.updates = 0
+        self._pending_epoch_update = False
+
     # -- averaging ------------------------------------------------------------------
     @torch.no_grad()
     def update(self, pl_module: torch.nn.Module) -> None:
         """Apply one update of the average towards the live weights."""
-        live = tensors_to_average(pl_module)
+        live = _named_tensors(pl_module)
         if self.updates == 0:
             for name, value in self.averaged.items():
                 value.copy_(live[name].detach())
@@ -311,7 +352,7 @@ class EMAWeightAveragingCallback(Callback):
             or self._live_backup is not None
         ):
             return
-        live = tensors_to_average(pl_module)
+        live = _named_tensors(pl_module)
         self._live_backup = {
             name: live[name].detach().clone() for name in self.averaged
         }

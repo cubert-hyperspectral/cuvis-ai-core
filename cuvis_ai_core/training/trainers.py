@@ -8,6 +8,7 @@ from typing import Any
 import pytorch_lightning as pl
 import torch
 from loguru import logger
+from pytorch_lightning.callbacks import ModelCheckpoint
 from torch.optim import Optimizer
 
 from cuvis_ai_core.node.node import Node
@@ -364,6 +365,22 @@ class GradientTrainer(pl.LightningModule):
                 if isinstance(callback, PostFitCallback)
             )
             callbacks = rest[:insert_at] + averaging_callbacks + rest[insert_at:]
+        # A weights-only checkpoint drops the callbacks' state, the average included, so
+        # a run that picks its best checkpoint by the average's metrics could not put
+        # that average back after the fit: the post-fit steps would calibrate, evaluate
+        # and save live weights that were never validated.
+        if any(
+            callback.evaluate_with == "averaged" for callback in averaging_callbacks
+        ) and any(
+            isinstance(callback, ModelCheckpoint) and callback.save_weights_only
+            for callback in callbacks
+        ):
+            raise ValueError(
+                "callbacks.ema_weight_averaging with evaluate_with: averaged needs "
+                "checkpoints that keep the weight average, but a ModelCheckpoint has "
+                "save_weights_only=True, which drops it. Set save_weights_only to false, "
+                "or evaluate_with to live."
+            )
         trainer_kwargs["callbacks"] = callbacks
 
         # Automatic checkpointing: enable whenever a checkpoint callback is
