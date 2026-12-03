@@ -985,6 +985,69 @@ def test_a_fit_that_fails_in_validation_leaves_the_live_weights(tmp_path) -> Non
 
 
 @needs_weight_averaging_schema
+def test_an_exception_checkpoint_keeps_the_average_to_resume(tmp_path) -> None:
+    """Lightning runs checkpoint callbacks last, so OnExceptionCheckpoint saves after
+    the averaging callback has handled the failure; the checkpoint must still hold the
+    average and its update count, or a resumed run restarts the average."""
+    from pytorch_lightning.callbacks import OnExceptionCheckpoint
+
+    from cuvis_ai_core.training.config import (
+        ModelCheckpointConfig,
+        OptimizerConfig,
+        TrainingConfig,
+    )
+    from cuvis_ai_core.training.trainers import GradientTrainer
+    from cuvis_ai_schemas.training.callbacks import (
+        CallbacksConfig,
+        EMAWeightAveragingConfig,
+    )
+
+    pipeline = CuvisPipeline("ema_exception_checkpoint")
+    node, loss = _Mean(name="mean"), _Loss(name="loss")
+    pipeline.connect(node.outputs.out, loss.value)
+    trainer = GradientTrainer(
+        pipeline=pipeline,
+        datamodule=_Data(),
+        loss_nodes=[loss],
+        training_config=TrainingConfig(
+            seed=0,
+            max_epochs=3,
+            accelerator="cpu",
+            enable_progress_bar=False,
+            num_sanity_val_steps=0,
+            default_root_dir=str(tmp_path),
+            optimizer=OptimizerConfig(name="sgd", lr=0.3),
+            callbacks=CallbacksConfig(
+                ema_weight_averaging=EMAWeightAveragingConfig(decay=0.5),
+                checkpoint=ModelCheckpointConfig(
+                    dirpath=str(tmp_path / "checkpoints"),
+                    monitor="val_loss",
+                    mode="min",
+                    save_top_k=1,
+                ),
+            ),
+        ),
+        callbacks=[
+            _FailSecondValidation(node),
+            OnExceptionCheckpoint(dirpath=str(tmp_path)),
+        ],
+    )
+    with pytest.raises(RuntimeError, match="validation failed"):
+        trainer.fit()
+    averaging_callback = next(
+        c
+        for c in trainer.trainer.callbacks
+        if isinstance(c, EMAWeightAveragingCallback)
+    )
+
+    saved = torch.load(tmp_path / "on_exception.ckpt", weights_only=True)
+    state = saved["callbacks"][WEIGHT_AVERAGING_STATE_KEY]
+    assert state["updates"] == averaging_callback.updates > 0
+    name = next(k for k in state["averaged"] if k.endswith("weight"))
+    assert torch.equal(state["averaged"][name], averaging_callback.averaged[name])
+
+
+@needs_weight_averaging_schema
 @pytest.mark.parametrize("early_stop", [False, True], ids=["last_epoch", "early_stop"])
 def test_last_epoch_and_early_stop_flush_before_post_fit_callback(
     tmp_path, early_stop: bool
@@ -1524,3 +1587,30 @@ def test_a_failed_fit_stops_swapping_the_average_in() -> None:
     assert all(torch.equal(_floats(model)[k], current[k]) for k in current)
     assert callback.updates == 1
     assert all(v.device.type == "cpu" for v in callback.averaged.values())
+
+
+def test_a_failed_fit_keeps_its_average_in_the_checkpoint_state() -> None:
+    """After a failure the module holds the live weights the average belongs to, so
+    the state an exception checkpoint saves resumes the average, its update count and
+    a pending epoch-end update."""
+    model = _model()
+    callback = EMAWeightAveragingCallback(
+        _config(decay=0.5, decay_warmup_tau=0.0, update_starting_at_epoch=0)
+    )
+    trainer = _start(callback, model)
+    _optimizer_step(callback, trainer, model)
+    _optimizer_step(callback, trainer, model)
+    callback.on_train_epoch_end(trainer, model)
+    averaged = {k: v.clone() for k, v in callback.averaged.items()}
+    callback.on_exception(trainer, model, RuntimeError("validation batch failed"))
+
+    state = callback.state_dict()
+    resumed = EMAWeightAveragingCallback(
+        _config(decay=0.5, decay_warmup_tau=0.0, update_starting_at_epoch=0)
+    )
+    resumed.load_state_dict(state)
+    _start(resumed, copy.deepcopy(model))
+
+    assert resumed.updates == 2
+    assert resumed._pending_epoch_update
+    assert all(torch.equal(resumed.averaged[k], averaged[k]) for k in averaged)

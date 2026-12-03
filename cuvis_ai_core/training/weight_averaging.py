@@ -19,10 +19,12 @@ and the average is only kept in the checkpoints
 (``EMAWeightAveragingCallback.state_dict``). An evaluation pass swaps the average in
 only during a fit and during a ``validate()`` or ``test()`` that loaded it from its
 checkpoint; once that run ends (``teardown``) or fails (``on_exception``), a later pass on
-the same trainer scores the module as it is, a checkpoint saved then holds no average, and
-the average moves off the training device but stays readable on the callback. The
-averaged set is the trainable tensors when the fit starts; a parameter frozen later keeps
-its average, one made trainable later keeps its live value.
+the same trainer scores the module as it is, and the average moves off the training device
+but stays readable on the callback. A checkpoint written once a fit has finished (from
+``on_train_end`` on) holds no average, since the module then holds the post-fit weights;
+one written on a failure keeps it, so the run resumes it. The averaged
+set is the trainable tensors when the fit starts; a parameter frozen later keeps its
+average, one made trainable later keeps its live value.
 
 The epoch-end update is deferred: ``on_train_epoch_end`` only marks it pending for the
 epoch that just ended, and the next ``on_train_epoch_start`` (or ``on_train_end`` for the
@@ -137,6 +139,9 @@ class EMAWeightAveragingCallback(Callback):
         # True while a run uses the average: a fit, or an evaluation that loaded it
         # from its checkpoint. Only then does an evaluation pass swap it in.
         self._active = False
+        # True once a fit has finished: the module then holds the post-fit weights,
+        # which the average no longer belongs to, so checkpoints leave it out.
+        self._fit_finished = False
 
     @property
     def state_key(self) -> str:
@@ -184,6 +189,7 @@ class EMAWeightAveragingCallback(Callback):
         self._pending_epoch_update = bool(resumed.get("pending_epoch_update", False))
         self._resumed_state = None
         self._active = True
+        self._fit_finished = False
 
     def on_fit_start(self, trainer: Trainer, pl_module: LightningModule) -> None:
         """Start the average from the live weights, or from a resumed checkpoint."""
@@ -196,6 +202,7 @@ class EMAWeightAveragingCallback(Callback):
         self._last_step = int(trainer.global_step)
         self._pending_epoch_update = False
         self._active = True
+        self._fit_finished = False
 
     def on_validation_start(self, trainer: Trainer, pl_module: LightningModule) -> None:
         """Apply a resumed average for a standalone ``validate()`` (outside ``fit()``).
@@ -300,6 +307,7 @@ class EMAWeightAveragingCallback(Callback):
         self._swap_out(pl_module)
         if self.evaluate_with == "averaged" and self.updates > 0:
             copy_into(pl_module, self.averaged)
+        self._fit_finished = True
 
     def on_exception(
         self, trainer: Trainer, pl_module: LightningModule, exception: BaseException
@@ -322,8 +330,8 @@ class EMAWeightAveragingCallback(Callback):
         A later ``validate()`` or ``test()`` on the same trainer then scores the module
         as it is (after a fit: as the post-fit step left it, restored and calibrated)
         instead of swapping this run's average back in; a ``ckpt_path`` with its own
-        average loads that one. The average stays readable on the callback, but a
-        checkpoint saved after the run holds none (see :meth:`state_dict`).
+        average loads that one. The average stays readable on the callback; after a
+        finished fit a checkpoint holds none (see :meth:`state_dict`).
         """
         self._swap_out(pl_module)
         self._release()
@@ -390,12 +398,15 @@ class EMAWeightAveragingCallback(Callback):
     def state_dict(self) -> dict[str, Any]:
         """The average, the update count and the evaluated weights, for the checkpoint.
 
-        Empty while no run uses the average (Lightning then writes no state for this
-        callback): a checkpoint saved after a fit holds the module as the post-fit step
-        left it, and its average would be swapped over those weights when the
-        checkpoint is evaluated.
+        Empty once a fit has finished (Lightning then writes no state for this
+        callback): from ``on_train_end`` on (a ``save_last`` that ``ModelCheckpoint``
+        writes there included), the module holds the post-fit weights, and an average saved beside
+        them would be swapped over them when that checkpoint is evaluated. A failed fit
+        keeps it, since the module then holds the live weights the average belongs to,
+        so a checkpoint written on the failure (``OnExceptionCheckpoint``,
+        ``ModelCheckpoint(save_on_exception=True)``) resumes the average.
         """
-        if not self._active:
+        if self._fit_finished:
             return {}
         return {
             "averaged": {
