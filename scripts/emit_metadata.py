@@ -24,9 +24,10 @@ One yaml file is one plugin (a bare manifest: ``name`` + source +
 once a tag is cut; the ``--check`` mode is the drift guard (non-zero exit
 when the committed metadata, including ``hparams``, no longer matches the
 live node specs or the live weight declarations). By default a class that
-fails to import or derive, or a parameter ``derive_hparam_specs`` cannot
-describe, is skipped with a warning; ``--strict`` turns either into a hard
-failure instead, in both write and check mode. A class whose ``HPARAM_SPECS``
+fails to import or derive is skipped with a warning, and a node with a
+parameter ``derive_hparam_specs`` cannot describe gets no ``hparams`` at all;
+``--strict`` turns either into a hard failure instead, in both write and
+check mode. A class whose ``HPARAM_SPECS``
 or ``HPARAM_EXCLUDE`` names a parameter its constructors do not take fails
 the run in every mode.
 
@@ -203,13 +204,16 @@ def _import_class(fqcn: str) -> type:
     return cls
 
 
-def _hparams_for(fqcn: str, node_class: type, *, strict: bool) -> dict[str, HparamSpec]:
+def _hparams_for(
+    fqcn: str, node_class: type, *, strict: bool
+) -> dict[str, HparamSpec] | None:
     """A node's constructor parameters as ``HparamSpec`` entries.
 
     Prints the parameters ``derive_hparam_specs`` could not describe, if any.
-    Under ``strict`` an undescribable parameter fails the run instead; without
-    it the parameter is silently left out of ``hparams`` (same as today's
-    import-failure skip-and-warn).
+    Under ``strict`` an undescribable parameter fails the run. Without it the
+    node gets no ``hparams`` at all (``None``): a mapping that leaves a
+    parameter out would read as the node's whole set, and a client that built
+    the node from it alone could miss a required one.
     """
     derived = derive_hparam_specs(node_class)
     if derived.not_described:
@@ -219,8 +223,10 @@ def _hparams_for(fqcn: str, node_class: type, *, strict: bool) -> dict[str, Hpar
                 f"{fqcn}: parameter(s) {names} could not be described as hparams"
             )
         logger.warning(
-            f"{fqcn}: parameter(s) {names} could not be described as hparams"
+            f"{fqcn}: parameter(s) {names} could not be described as hparams; "
+            "no hparams are written for this node"
         )
+        return None
     return derived.specs
 
 
@@ -328,7 +334,8 @@ def _entry_to_manifest_dict(entry: PluginCapabilityEntry) -> dict:
         out["output_specs"] = _drop_default_variadic(full["output_specs"])
     if full.get("doc_summary"):
         out["doc_summary"] = full["doc_summary"]
-    out["hparams"] = _hparams_to_manifest_dict(entry.hparams or {})
+    if entry.hparams is not None:  # an empty mapping is "takes no parameters"
+        out["hparams"] = _hparams_to_manifest_dict(entry.hparams)
     return _quote_for_yaml1_1(out)
 
 
@@ -560,11 +567,12 @@ def emit(
     success (or, in check mode, when the committed metadata is already in
     sync); False when ``check`` finds drift in either block.
 
-    Without ``strict``, a node class that fails to import, or a parameter
-    ``derive_hparam_specs`` cannot describe, is skipped (or dropped from
-    ``hparams``) with a warning, in both write and check mode. With
-    ``strict``, either failure raises instead, naming the class and, for an
-    undescribable parameter, the parameter too. A class whose ``HPARAM_SPECS``
+    Without ``strict``, a node class that fails to import is skipped with a
+    warning, and a node with a parameter ``derive_hparam_specs`` cannot
+    describe is written without ``hparams`` (it reads as "no specs
+    published"), in both write and check mode. With ``strict``, either
+    failure raises instead, naming the class and, for an undescribable
+    parameter, the parameter too. A class whose ``HPARAM_SPECS``
     or ``HPARAM_EXCLUDE`` is wrong (``HparamDeclarationError``) fails the run
     in every mode: it is a mistake in the class, not a missing dependency.
     """
@@ -732,8 +740,8 @@ def _main(argv: list[str] | None = None) -> int:
         help=(
             "Fail the run (non-zero exit) on a class that cannot be imported or "
             "derived, or a parameter that cannot be described as an hparam, in both "
-            "write and check mode. Without this flag such a class or parameter is "
-            "skipped with a warning."
+            "write and check mode. Without this flag such a class is skipped with a "
+            "warning, and a node with such a parameter gets no hparams."
         ),
     )
     args = parser.parse_args(argv)

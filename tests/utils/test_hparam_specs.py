@@ -614,6 +614,17 @@ def test_str_or_enum_union():
     }
 
 
+def test_str_or_enum_union_with_a_third_member_is_json():
+    """The enum's choices would shut out the values the third member allows."""
+
+    class StrEnumOrInt(_StopBase):
+        def __init__(self, value: Color | str | int = "red", **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+
+    derived = derive_hparam_specs(StrEnumOrInt)
+    assert derived.specs == {"value": HparamSpec(type="json", default="red")}
+
+
 def test_nullable_without_default():
     derived = derive_hparam_specs(Nullable)
     assert derived.specs == {
@@ -1188,16 +1199,6 @@ def test_keywords_unpacked_from_a_written_out_mapping_are_bound():
     UnpackedMapping(**_spec_defaults(derived))
 
 
-def test_mapping_unpacked_inside_a_written_out_mapping_binds_its_keys():
-    class NestedMapping(ThreeNames):
-        def __init__(self, own: int = 0, **kwargs: Any) -> None:
-            super().__init__(**{"a": 10, **{"b": 20}}, **kwargs)
-
-    derived = derive_hparam_specs(NestedMapping)
-    assert list(derived.specs) == ["own", "c"]
-    NestedMapping(**_spec_defaults(derived))
-
-
 def test_receiver_is_left_out_whatever_it_is_called():
     class OtherReceiver(_StopBase):
         def __init__(node, x: int = 1, **kwargs: Any) -> None:
@@ -1434,26 +1435,64 @@ def test_base_call_that_keeps_the_kwargs_offers_nothing_behind_it():
 _EXTRA_BINDINGS = {"a": 5}
 
 
-def test_mapping_the_call_does_not_write_out_leaves_the_names_open():
-    class SpreadsAMapping(ThreeNames):
-        def __init__(self, own: int = 0, **kwargs: Any) -> None:
-            super().__init__(**{**_EXTRA_BINDINGS, "b": 10}, **kwargs)
+class SpreadsAMappingInsideAMapping(ThreeNames):
+    def __init__(self, own: int = 0, **kwargs: Any) -> None:
+        super().__init__(**{"a": 10, **{"b": 20}}, **kwargs)
 
-    derived = derive_hparam_specs(SpreadsAMapping)
+
+class SpreadsAMappingFromOutside(ThreeNames):
+    def __init__(self, own: int = 0, **kwargs: Any) -> None:
+        super().__init__(**{**_EXTRA_BINDINGS, "b": 10}, **kwargs)
+
+
+class WritesAKeyBehindItsKwargs(ThreeNames):
+    """The written ``a`` wins over one from the caller."""
+
+    def __init__(self, own: int = 0, **kwargs: Any) -> None:
+        super().__init__(**{**kwargs, "a": 10})
+
+
+class WritesAKeyBeforeItsKwargs(ThreeNames):
+    """The caller's ``a`` wins over the written one, so ``a`` is not bound at all."""
+
+    def __init__(self, own: int = 0, **kwargs: Any) -> None:
+        super().__init__(**{"a": 8, **kwargs})
+        self.args_seen = kwargs
+
+
+class BuildsADictFromAMappingAndKwargs(ThreeNames):
+    def __init__(self, own: int = 0, **kwargs: Any) -> None:
+        super().__init__(**dict({"a": 8}, **kwargs))
+
+
+class PassesAMappingByName(ThreeNames):
+    def __init__(self, own: int = 0, **kwargs: Any) -> None:
+        super().__init__(**_EXTRA_BINDINGS, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "node_class",
+    [
+        SpreadsAMappingInsideAMapping,
+        SpreadsAMappingFromOutside,
+        WritesAKeyBehindItsKwargs,
+        WritesAKeyBeforeItsKwargs,
+        BuildsADictFromAMappingAndKwargs,
+        PassesAMappingByName,
+    ],
+)
+def test_mapping_that_is_not_written_out_flat_leaves_every_name_open(node_class):
+    """Which key wins inside such a mapping depends on its order, so none is read."""
+    derived = derive_hparam_specs(node_class)
     assert list(derived.specs) == ["own"]
-    # b is bound in plain sight; whether a or c is in the mapping the source does not say.
-    assert derived.not_described == ("a", "c")
+    assert derived.not_described == ("a", "b", "c")
 
 
-def test_own_kwargs_spread_inside_a_written_out_mapping_are_passed_on():
-    class SpreadsOwnKwargs(ThreeNames):
-        def __init__(self, own: int = 0, **kwargs: Any) -> None:
-            super().__init__(**{**kwargs, "a": 10})
-
-    derived = derive_hparam_specs(SpreadsOwnKwargs)
-    assert derived.not_described == ()
-    assert list(derived.specs) == ["own", "b", "c"]
-    SpreadsOwnKwargs(**_spec_defaults(derived))
+def test_key_written_before_the_kwargs_can_still_be_set_by_a_caller():
+    """Why such a key must not count as bound: leaving it out would hide a real parameter."""
+    WritesAKeyBeforeItsKwargs(a=12)
+    with pytest.raises(TypeError, match="multiple values"):
+        PassesAMappingByName(a=12)
 
 
 def test_two_argument_super_is_matched_by_the_class_not_by_its_name():

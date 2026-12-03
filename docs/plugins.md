@@ -74,10 +74,11 @@ class's or the `__init__` method's own
 docstring (a numpy-style `Parameters`/`Attributes` section or a Google-style `Args:` section). A
 node has to accept its own defaults in that JSON form, since it is the form a pipeline YAML carries:
 a constructor that needs the enum member, the `Path` or the tuple itself converts the value it is
-given. A parameter whose type cannot be turned into any of the above, not even `json`, is left out of
-`hparams` and printed as "not described" when the tool runs, and so is a positional-only
-parameter, which a pipeline cannot set by name; see
-[Keeping the catalog accurate](#keeping-the-catalog-accurate).
+given. A parameter whose type cannot be turned into any of the above, not even `json`, is printed
+as "not described" when the tool runs, and so is a positional-only parameter, which a pipeline
+cannot set by name. A node with such a parameter gets no `hparams` at all: a mapping that left
+it out would read as the node's whole set. List the parameter in `HPARAM_EXCLUDE` when it is not
+meant to be set; see [Keeping the catalog accurate](#keeping-the-catalog-accurate).
 
 A node class narrows what gets derived with two class attributes:
 
@@ -105,14 +106,16 @@ from the `super().__init__(...)` calls of each constructor in front of it (also 
 
 - Offered: every such call passes `**kwargs` on and leaves the parameter unbound. This is the usual
   `super().__init__(..., **kwargs)`.
-- Left out: every such call binds the parameter itself, by keyword or in a mapping written out in
-  the call (passing it a second time would fail), or keeps `**kwargs` to itself.
+- Left out: every such call binds the parameter itself, by keyword or in a mapping written out
+  flat in the call (`**{"a": 1}`, `**dict(a=1)`; passing it a second time would fail), or keeps
+  `**kwargs` to itself.
 - Reported: everything else. The derivation never guesses, so such a parameter is not offered and
   is printed as "not described", and `--strict` fails on it. That covers every other way to reach
   a base constructor (`Base.__init__(self, ...)`, `super` anchored on another class, a positional
   argument, a constructor kept under another name), a mapping unpacked into the call that is not
-  written out there, two calls that disagree (one in each branch of an `if`), a constructor
-  without a base call, and a constructor whose source cannot be read.
+  written out flat there (a name, a call, or a mapping with another one spread inside, where the
+  order decides which key wins), two calls that disagree (one in each branch of an `if`), a
+  constructor without a base call, and a constructor whose source cannot be read.
 
 Three things the text of a constructor does not show, and the derivation therefore neither derives
 nor reports:
@@ -326,9 +329,10 @@ uv run python -m scripts.emit_metadata --manifest configs/plugins/adaclip.yaml -
 `--check` exits non-zero when the committed metadata, `hparams` included, has drifted from the live
 specs. It reads the committed manifest the way the runtime does (PyYAML, YAML 1.1), and the tool
 writes text such a reader would take for a boolean or a number (`off`, `no`, `1:20`) in quotes.
-By default a node class that cannot be imported or derived, or a parameter that cannot be
-described as an `HparamSpec`, is skipped (or left out of `hparams`) with a warning, in both write
-and `--check` mode. `--strict` turns either into a hard failure instead, naming the class and, for
+By default a node class that cannot be imported or derived is skipped with a warning, and a node
+with a parameter that cannot be described as an `HparamSpec` is written without `hparams` (it
+then reads as "no specs published"), in both write and `--check` mode. `--strict` turns either
+into a hard failure instead, naming the class and, for
 an undescribable parameter, the parameter too: use it in release CI once every plugin's node
 classes are expected to fully introspect. A manifest whose node classes all fail to import is
 refused in either mode, since nothing would be left to write or to compare. So is a class whose

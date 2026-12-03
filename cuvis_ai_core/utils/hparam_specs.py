@@ -442,43 +442,30 @@ def _unpacked_keywords(
 ) -> tuple[set[str], bool, bool]:
     """What a ``**value`` in a call passes: its written-out keys, and two flags.
 
-    The first flag says that the constructor's own ``**kwargs`` are in it, the
-    second that it holds something the source does not show. ``{"a": 1}``,
-    ``dict(a=1)`` and mappings nested in them are read; any other value, a
-    name or a call, is not.
+    The first flag says that the value is the constructor's own ``**kwargs``,
+    the second that it is something the source does not settle. A mapping
+    written out flat is read: ``{"a": 1}`` and ``dict(a=1)``. Anything else is
+    not, which includes a mapping with another one spread inside it: there the
+    order decides which key wins (``{"a": 1, **kwargs}`` leaves ``a`` to the
+    caller, ``{**kwargs, "a": 1}`` does not), and that is not guessed.
     """
     if isinstance(node, ast.Name) and node.id == own_kwargs:
         return set(), True, False
-    keys: set[str] = set()
-    forwards = opaque = False
-    parts: list[ast.AST] = []
+    written: list[Any] | None = None  # a key that is no text stands for a spread
     if isinstance(node, ast.Dict):
-        for key, value in zip(node.keys, node.values, strict=True):
-            if key is None:  # a mapping unpacked inside the literal
-                parts.append(value)
-            elif isinstance(key, ast.Constant) and isinstance(key.value, str):
-                keys.add(key.value)
-            else:
-                opaque = True  # a key that is computed
+        written = [
+            key.value if isinstance(key, ast.Constant) else None for key in node.keys
+        ]
     elif (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
         and node.func.id == "dict"
+        and not node.args
     ):
-        parts.extend(node.args)
-        for keyword in node.keywords:
-            if keyword.arg is not None:
-                keys.add(keyword.arg)
-            else:
-                parts.append(keyword.value)
-    else:
+        written = [keyword.arg for keyword in node.keywords]
+    if written is None or not all(isinstance(key, str) for key in written):
         return set(), False, True
-    for part in parts:
-        part_keys, part_forwards, part_opaque = _unpacked_keywords(part, own_kwargs)
-        keys |= part_keys
-        forwards = forwards or part_forwards
-        opaque = opaque or part_opaque
-    return keys, forwards, opaque
+    return set(written), False, False
 
 
 # ---------------------------------------------------------------------------
@@ -744,7 +731,7 @@ def _resolve_union(members: list[Any]) -> _TypeResolution:
     if set(real) == {str, Path}:
         return _TypeResolution(kind="str")
     enum_members = [m for m in real if isinstance(m, type) and issubclass(m, Enum)]
-    if len(enum_members) == 1 and any(m is str for m in real):
+    if len(enum_members) == 1 and set(real) == {enum_members[0], str}:
         return _resolve_type(enum_members[0])
     resolved = [_resolve_type(m) for m in real]
     if all(r.kind == "unsupported" for r in resolved):

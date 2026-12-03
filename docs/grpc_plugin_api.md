@@ -303,9 +303,10 @@ for node in resp.nodes:
 published for it" (`hparams` itself is empty in both cases, so a client must read the flag before
 deciding whether to show a bare node or an unconfigurable one). It is `true` when:
 
-- the node is builtin, and `cuvis_ai_core.utils.hparam_specs.derive_hparam_specs` succeeded on its
-  constructor (the derivation is cached per class; a class whose derivation fails is logged, still
-  listed in the palette, and answered with `hparams_declared=false`); or
+- the node is builtin, and `cuvis_ai_core.utils.hparam_specs.derive_hparam_specs` described every
+  parameter of its constructor (the derivation is cached per class; a class whose derivation
+  fails, or leaves a parameter undescribed, is logged, still listed in the palette, and answered
+  with `hparams_declared=false` and no specs); or
 - the node is a plugin's, and its manifest's capability entry carries an `hparams` mapping,
   including an empty one (`hparams: {}`): a manifest written before this release, with no
   `hparams` key at all, answers `hparams_declared=false`.

@@ -390,6 +390,26 @@ def test_emit_prints_not_described_parameters(tmp_path, monkeypatch, logged):
     assert f"{package}.node.BadParamNode" in out
 
 
+def test_emit_writes_no_hparams_for_a_node_it_cannot_describe_in_full(
+    tmp_path, monkeypatch
+):
+    """An ``hparams`` mapping says "these are the node's parameters".
+
+    With a parameter left out, a client would build the node from an
+    incomplete set (the fixture's ``thing`` is required). So the entry gets
+    no ``hparams`` key and reads as "no specs published".
+    """
+    _, manifest = _make_plugin_with_bad_param(tmp_path, monkeypatch)
+    assert emit(manifest, check=False) is True
+
+    entry = yaml.safe_load(manifest.read_text(encoding="utf-8"))["capabilities"][0]
+    assert "hparams" not in entry
+    node_entry = load_plugin_manifest(manifest).capabilities[0]
+    assert node_entry.hparams is None
+    # The check agrees with what the tool just wrote.
+    assert emit(manifest, check=True) is True
+
+
 def test_emit_default_mode_skips_import_failure_with_a_warning(tmp_path, logged):
     """Without --strict, a class that fails to import is skipped, as before."""
     manifest = tmp_path / "m.yaml"

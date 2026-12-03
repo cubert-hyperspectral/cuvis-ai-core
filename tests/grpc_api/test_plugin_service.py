@@ -827,6 +827,43 @@ class TestPluginServiceMetadata:
         assert node.hparams_declared is True
         assert list(node.hparams) == []
 
+    def test_list_available_nodes_builtin_with_an_undescribed_parameter_is_not_declared(
+        self,
+    ):
+        """Specs that leave a parameter out must not read as the node's whole set.
+
+        A client that sees ``hparams_declared`` builds the node from the specs
+        alone; with a required parameter missing from them that node cannot be
+        built. So an incomplete derivation is answered like no derivation.
+        """
+        session_id = self.session_manager.create_session()
+
+        from cuvis_ai_core.node import Node
+
+        class NotJson:
+            pass
+
+        @NodeRegistry.register
+        class HalfDescribedNode(Node):
+            INPUT_SPECS = {}
+            OUTPUT_SPECS = {}
+
+            def __init__(self, thing: NotJson, threshold: float = 0.5, **kwargs):
+                super().__init__(**kwargs)
+
+            def forward(self, **inputs):
+                return {}
+
+            def load(self, params, serial_dir):
+                pass
+
+        request = cuvis_ai_pb2.ListAvailableNodesRequest(session_id=session_id)
+        response = self.plugin_service.list_available_nodes(request, self.mock_context)
+
+        node = next(n for n in response.nodes if n.class_name == "HalfDescribedNode")
+        assert node.hparams_declared is False
+        assert list(node.hparams) == []
+
     def test_derive_builtin_hparams_caches_per_class(self, monkeypatch):
         """Two catalog listings for the same builtin class derive its hparams
         once; the second answer comes from the cache."""
@@ -1367,9 +1404,10 @@ class TestPluginServiceFastHandlers:
         assert by_name["l"].source == "."
 
     def test_plugin_info_names_package_source_type_and_index(self):
-        """A package manifest can never load (``load_plugin`` refuses it), so
-        ``_plugin_info`` is exercised directly on the dict shape a package
-        manifest's ``model_dump()`` would produce."""
+        """``load_plugin`` refuses a package manifest, but a child runtime
+        records whatever its parent resolved (``InitializeSession``), so
+        ``_plugin_info`` has to name the type. It is exercised directly on the
+        dict shape a package manifest's ``model_dump()`` produces."""
         config = {
             "name": "closed_plugin",
             "package_name": "cuvis-ai-closed-samples",

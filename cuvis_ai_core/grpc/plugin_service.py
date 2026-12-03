@@ -171,21 +171,24 @@ def _extract_node_metadata(
 @functools.lru_cache(maxsize=None)
 def _derive_builtin_hparams(
     node_class: type,
-) -> tuple[cuvis_ai_pb2.HparamSpec, ...]:
+) -> tuple[cuvis_ai_pb2.HparamSpec, ...] | None:
     """Derive and convert one builtin class's hparam specs, cached per class.
 
     Raises on a derivation failure; the caller decides how to answer a
     broken class (``hparams_declared=False``, no hparams, node still
-    listed). A name ``derive_hparam_specs`` could not describe is logged as
-    a warning, once per class, and otherwise ignored: the parameters it
-    could describe still make it onto the wire.
+    listed). ``None`` when ``derive_hparam_specs`` could not describe one of
+    the parameters (logged as a warning, once per class): specs that leave a
+    parameter out are not the node's parameters, and a client that built the
+    node from them alone could miss a required one.
     """
     derived = derive_hparam_specs(node_class)
     if derived.not_described:
         logger.warning(
             f"Could not derive hparam specs for parameters "
-            f"{derived.not_described} of '{node_class.__name__}'"
+            f"{derived.not_described} of '{node_class.__name__}'; "
+            "no specs are published for it"
         )
+        return None
     return tuple(
         hparam_spec_to_proto(name, spec) for name, spec in derived.specs.items()
     )
@@ -545,8 +548,9 @@ class PluginService:
             if node_class is not None:
                 doc_summary = doc_summary_for(node_class)
                 try:
-                    hparams = _derive_builtin_hparams(node_class)
-                    hparams_declared = True
+                    derived_hparams = _derive_builtin_hparams(node_class)
+                    hparams_declared = derived_hparams is not None
+                    hparams = derived_hparams or ()
                 except Exception as e:
                     logger.opt(exception=True).warning(
                         f"Failed to derive hparam specs for builtin node "
