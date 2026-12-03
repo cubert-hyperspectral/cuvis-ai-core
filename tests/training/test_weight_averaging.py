@@ -1463,6 +1463,55 @@ def test_a_checkpoint_saved_after_the_fit_is_scored_on_its_own_weights(
     assert recorder.seen == [pytest.approx(7.0)]
 
 
+@needs_weight_averaging_schema
+def test_a_last_checkpoint_written_at_train_end_holds_no_average(tmp_path) -> None:
+    """With save_top_k=0 ModelCheckpoint writes save_last only in on_train_end, after
+    the averaging callback put the average on the module and the post-fit step ran.
+    The module no longer holds the live weights the average belongs to, so that
+    checkpoint holds no average."""
+    from cuvis_ai_core.training.config import (
+        CallbacksConfig,
+        ModelCheckpointConfig,
+        OptimizerConfig,
+        TrainingConfig,
+    )
+    from cuvis_ai_core.training.trainers import GradientTrainer
+    from cuvis_ai_schemas.training.callbacks import EMAWeightAveragingConfig
+
+    pipeline = CuvisPipeline("ema_last_at_train_end")
+    node, loss = _Mean(name="mean"), _Loss(name="loss")
+    pipeline.connect(node.outputs.out, loss.value)
+    trainer = GradientTrainer(
+        pipeline=pipeline,
+        datamodule=_Data(),
+        loss_nodes=[loss],
+        training_config=TrainingConfig(
+            seed=0,
+            max_epochs=2,
+            accelerator="cpu",
+            enable_progress_bar=False,
+            num_sanity_val_steps=0,
+            default_root_dir=str(tmp_path),
+            optimizer=OptimizerConfig(name="sgd", lr=0.3),
+            callbacks=CallbacksConfig(
+                ema_weight_averaging=EMAWeightAveragingConfig(decay=0.5),
+                checkpoint=ModelCheckpointConfig(
+                    dirpath=str(tmp_path / "checkpoints"),
+                    monitor="val_loss",
+                    mode="min",
+                    save_top_k=0,
+                    save_last=True,
+                ),
+            ),
+        ),
+    )
+    trainer.fit()
+
+    last = torch.load(tmp_path / "checkpoints" / "last.ckpt", weights_only=True)
+    assert last["global_step"] == trainer.trainer.global_step
+    assert WEIGHT_AVERAGING_STATE_KEY not in (last.get("callbacks") or {})
+
+
 def test_after_a_fit_a_later_pass_and_checkpoint_carry_no_average() -> None:
     """Once the fit ends the callback stops swapping: a later validate() or test()
     on the same trainer scores the module as the post-fit step left it, and a
@@ -1476,6 +1525,9 @@ def test_after_a_fit_a_later_pass_and_checkpoint_carry_no_average() -> None:
     _optimizer_step(callback, trainer, model)
     _optimizer_step(callback, trainer, model)
     callback.on_train_end(trainer, model)
+    # a checkpoint ModelCheckpoint writes later in on_train_end (save_last) is
+    # already past the applied average, before teardown runs
+    assert callback.state_dict() == {}
     averaged = {k: v.clone() for k, v in callback.averaged.items()}
     with torch.no_grad():
         for p in model.parameters():
