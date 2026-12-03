@@ -643,6 +643,30 @@ def test_parameter_that_takes_anything_is_nullable():
     }
 
 
+def test_union_with_a_member_that_admits_none_is_nullable():
+    """``Any`` and ``Literal[None]`` admit ``None`` inside a union as well."""
+
+    class TakesUnions(_StopBase):
+        def __init__(
+            self,
+            first: int | Any = 1,
+            second: Any | int = 1,
+            third: int | Literal[None] = 1,
+            fourth: int | str = 1,
+            **kwargs: Any,
+        ) -> None:
+            super().__init__()
+
+    derived = derive_hparam_specs(TakesUnions)
+    assert derived.not_described == ()
+    assert {name: spec.nullable for name, spec in derived.specs.items()} == {
+        "first": True,
+        "second": True,
+        "third": True,
+        "fourth": False,
+    }
+
+
 def test_nullable_without_default():
     derived = derive_hparam_specs(Nullable)
     assert derived.specs == {
@@ -1017,6 +1041,30 @@ def test_unknown_exclude_name_raises():
         derive_hparam_specs(MisspeltExclude)
 
 
+@pytest.mark.parametrize(
+    ("attribute", "value", "message"),
+    [
+        ("HPARAM_SPECS", {"level": None}, r"HPARAM_SPECS\['level'\]"),
+        ("HPARAM_SPECS", {"level": ["min", 0]}, r"HPARAM_SPECS\['level'\]"),
+        ("HPARAM_SPECS", {"level": {"min": "low"}}, r"HPARAM_SPECS\['level'\]"),
+        ("HPARAM_SPECS", ["level"], "HPARAM_SPECS"),
+        ("HPARAM_EXCLUDE", "level", "HPARAM_EXCLUDE"),
+        ("HPARAM_EXCLUDE", 5, "HPARAM_EXCLUDE"),
+        ("HPARAM_EXCLUDE", {"level": True}, "HPARAM_EXCLUDE"),
+    ],
+)
+def test_declaration_of_the_wrong_shape_raises(attribute, value, message):
+    """A declaration nobody can read is the class's mistake, like a misspelt name."""
+
+    class Declares(_StopBase):
+        def __init__(self, level: int = 1, **kwargs: Any) -> None:
+            super().__init__()
+
+    setattr(Declares, attribute, value)
+    with pytest.raises(HparamDeclarationError, match=f"Declares.{message}"):
+        derive_hparam_specs(Declares)
+
+
 def test_declaration_error_is_a_value_error():
     assert issubclass(HparamDeclarationError, ValueError)
 
@@ -1208,7 +1256,7 @@ def test_own_var_positional_passed_on_binds_nothing():
 def test_keywords_unpacked_from_a_written_out_mapping_are_bound():
     class UnpackedMapping(ThreeNames):
         def __init__(self, own: int = 0, **kwargs: Any) -> None:
-            super().__init__(**{"a": 10}, **dict(b=20), **kwargs)
+            super().__init__(**{"a": 10}, **{"b": 20}, **kwargs)
 
     derived = derive_hparam_specs(UnpackedMapping)
     assert list(derived.specs) == ["own", "c"]
@@ -1223,6 +1271,34 @@ def test_receiver_is_left_out_whatever_it_is_called():
     derived = derive_hparam_specs(OtherReceiver)
     assert derived.not_described == ()
     assert derived.specs == {"x": HparamSpec(type="int", default=1)}
+
+
+def test_base_parameter_named_like_a_receiver_in_front_of_it_is_reported():
+    """A caller cannot pass it: the keyword is taken for the subclass's own receiver."""
+
+    class NamesAParameterSelf(_StopBase):
+        def __init__(this, self: int = 3, **kwargs: Any) -> None:
+            super().__init__()
+
+    class TakesItsReceiverByKeyword(NamesAParameterSelf):
+        def __init__(self, own: int = 0, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+
+    class TakesItsReceiverByPositionOnly(NamesAParameterSelf):
+        def __init__(self, /, own: int = 0, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+
+    derived = derive_hparam_specs(TakesItsReceiverByKeyword)
+    assert list(derived.specs) == ["own"]
+    assert derived.not_described == ("self",)
+    with pytest.raises(TypeError, match="multiple values"):
+        TakesItsReceiverByKeyword(**{"self": 3})
+
+    # A receiver that is positional-only leaves the name to the caller's keywords.
+    derived = derive_hparam_specs(TakesItsReceiverByPositionOnly)
+    assert derived.not_described == ()
+    assert list(derived.specs) == ["own", "self"]
+    TakesItsReceiverByPositionOnly(**_spec_defaults(derived))
 
 
 @pytest.mark.parametrize("wrapper", [staticmethod, classmethod])
@@ -1396,6 +1472,59 @@ class RebindsItsArgs(ThreeNames):
         super().__init__(*args, **kwargs)
 
 
+class RebindsItsArgsInAPattern(ThreeNames):
+    """A ``match`` capture gives ``*args`` a value without an assignment."""
+
+    def __init__(self, own: int = 0, *args: Any, **kwargs: Any) -> None:
+        match (7,):
+            case [*args]:
+                pass
+        super().__init__(*args, **kwargs)
+
+
+class RebindsItsArgsInANestedScope(ThreeNames):
+    def __init__(self, own: int = 0, *args: Any, **kwargs: Any) -> None:
+        def refill() -> None:
+            nonlocal args
+            args = (7,)
+
+        refill()
+        super().__init__(*args, **kwargs)
+
+
+class RebindsItsReceiver(ThreeNames):
+    """The base constructor then runs on whatever the name stands for."""
+
+    def __init__(self, own: int = 0, **kwargs: Any) -> None:
+        self = kwargs.pop("stand_in", self)
+        super().__init__(**kwargs)
+
+
+class GivesSuperAnotherMeaning(ThreeNames):
+    """``super`` is a name of the constructor here, not the builtin."""
+
+    def __init__(self, own: int = 0, **kwargs: Any) -> None:
+        super = _Helper
+        super().__init__(**kwargs)
+
+
+class RebindsTheClassItAnchorsOn(ThreeNames):
+    def __init__(self, own: int = 0, **kwargs: Any) -> None:
+        RebindsTheClassItAnchorsOn = type(self).__mro__[1]
+        self.RebindsTheClassItAnchorsOn = RebindsTheClassItAnchorsOn
+        super(RebindsTheClassItAnchorsOn, self).__init__(a=10, **kwargs)
+
+
+def _takes_super_from_an_enclosing_scope() -> type:
+    super = _Helper
+
+    class TakesSuperFromOutside(ThreeNames):
+        def __init__(self, own: int = 0, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+
+    return TakesSuperFromOutside
+
+
 def _calls_through_an_alias_from_outside() -> type:
     alias = ThreeNames
 
@@ -1423,6 +1552,12 @@ def _calls_through_an_alias_from_outside() -> type:
         (CallsAnotherObjectsConstructor, ("a", "b", "c")),
         (NamesTheConstructorInAString, ("a", "b", "c")),
         (RebindsItsArgs, ("a", "b", "c")),
+        (RebindsItsArgsInAPattern, ("a", "b", "c")),
+        (RebindsItsArgsInANestedScope, ("a", "b", "c")),
+        (RebindsItsReceiver, ("a", "b", "c")),
+        (GivesSuperAnotherMeaning, ("a", "b", "c")),
+        (RebindsTheClassItAnchorsOn, ("a", "b", "c")),
+        (_takes_super_from_an_enclosing_scope(), ("a", "b", "c")),
         (_calls_through_an_alias_from_outside(), ("a", "b", "c")),
     ],
     ids=lambda value: getattr(value, "__name__", None),
@@ -1432,6 +1567,41 @@ def test_any_other_way_to_reach_a_base_constructor_is_reported(node_class, repor
     derived = derive_hparam_specs(node_class)
     assert list(derived.specs) == ["own"]
     assert derived.not_described == reported
+
+
+def test_super_that_the_module_defines_is_not_the_builtin(tmp_path, monkeypatch):
+    """A module-level ``super`` stands in for the builtin in every constructor of that module."""
+    import importlib
+
+    module_name = "hparam_fixture_with_its_own_super"
+    (tmp_path / f"{module_name}.py").write_text(
+        "class Stop:\n"
+        "    def __init__(self, *args):\n"
+        "        pass\n"
+        "\n"
+        "\n"
+        "class Far(Stop):\n"
+        "    def __init__(self, width: int = 3, **kwargs):\n"
+        "        Stop.__init__(self)\n"
+        "\n"
+        "\n"
+        "def super():\n"
+        "    return Far()\n"
+        "\n"
+        "\n"
+        "class Near(Far):\n"
+        "    def __init__(self, own: int = 0, **kwargs):\n"
+        "        super().__init__(**kwargs)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    try:
+        near = importlib.import_module(module_name).Near
+        derived = derive_hparam_specs(near)
+    finally:
+        sys.modules.pop(module_name, None)
+    assert list(derived.specs) == ["own"]
+    assert derived.not_described == ("width",)
 
 
 # ---------------------------------------------------------------------------
@@ -1514,6 +1684,13 @@ class PassesAMappingByName(ThreeNames):
         super().__init__(**_EXTRA_BINDINGS, **kwargs)
 
 
+class CallsDictForAMapping(ThreeNames):
+    """A call is no written-out mapping: what ``dict`` stands for is not the text's to say."""
+
+    def __init__(self, own: int = 0, **kwargs: Any) -> None:
+        super().__init__(**dict(a=10), **kwargs)
+
+
 @pytest.mark.parametrize(
     "node_class",
     [
@@ -1523,6 +1700,7 @@ class PassesAMappingByName(ThreeNames):
         WritesAKeyBeforeItsKwargs,
         BuildsADictFromAMappingAndKwargs,
         PassesAMappingByName,
+        CallsDictForAMapping,
     ],
 )
 def test_mapping_that_is_not_written_out_flat_leaves_every_name_open(node_class):

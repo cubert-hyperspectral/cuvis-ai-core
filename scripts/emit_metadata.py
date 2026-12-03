@@ -61,6 +61,7 @@ import torch
 import yaml
 from loguru import logger
 from ruamel.yaml import YAML
+from ruamel.yaml.representer import RoundTripRepresenter
 from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 
 from cuvis_ai_core.utils.hparam_specs import (
@@ -530,18 +531,26 @@ def _represent_float(representer: Any, data: float) -> Any:
     )
 
 
+class _ManifestRepresenter(RoundTripRepresenter):
+    """ruamel's round-trip representer with this tool's float form.
+
+    A class of its own: ruamel keeps its representers in a table on the class,
+    which every ``YAML()`` of the process shares, and another writer must not
+    inherit the form.
+    """
+
+
+_ManifestRepresenter.add_representer(float, _represent_float)
+
+
 def _yaml() -> YAML:
     """Build the ruamel ``YAML`` writer: quotes kept, leaf lists inline, block maps."""
     y = YAML()
+    y.Representer = _ManifestRepresenter
     y.preserve_quotes = True
     # None = leaf (scalar-only) collections like `shape` / `tags` render inline
     # (`shape: [-1, -1, -1, 3]`); maps and the capability list stay block-style.
-    # Set before add_representer: ruamel's representer registration mutates a
-    # shared, class-level dict, and doing that first defeats flow-style
-    # defaulting for every plain list or dict the writer builds fresh (as
-    # opposed to one loaded from the original document).
     y.default_flow_style = None
-    y.representer.add_representer(float, _represent_float)
     y.width = 1_000_000  # never line-wrap long scalars (e.g. icon_svg)
     y.indent(mapping=2, sequence=2, offset=0)
     return y

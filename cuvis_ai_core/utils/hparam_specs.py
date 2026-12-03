@@ -265,6 +265,21 @@ def _declared_parameters(init: Any) -> list[inspect.Parameter]:
     ]
 
 
+def _keyword_receiver(init: Any) -> str | None:
+    """The name of ``init``'s receiver when a keyword of that name would be taken for it.
+
+    ``None`` for a receiver that is positional-only: its name is then free for
+    a keyword that travels on in ``**kwargs``.
+    """
+    try:
+        parameters = list(inspect.signature(init).parameters.values())
+    except (TypeError, ValueError):
+        return None
+    if parameters and parameters[0].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD:
+        return parameters[0].name
+    return None
+
+
 def _walk_classes(node_class: type, stop_at: type) -> list[tuple[type, Any]]:
     """``(class, its own __init__ or None)`` pairs the hparam walk visits, leaf first.
 
@@ -357,6 +372,46 @@ def _named_object(node: ast.AST, function: Any) -> Any:
     return scope.nonlocals.get(node.id, scope.globals.get(node.id))
 
 
+def _binds_anew(function_node: ast.AST, names: set[str]) -> bool:
+    """Whether the text of a constructor gives one of ``names`` another meaning.
+
+    The reader takes a few names at their word: the receiver, the
+    constructor's own ``*args`` and ``super``. That holds only while the
+    constructor does not bind them itself: by an assignment, a ``del``, a loop
+    or ``with`` target, an import, a ``def`` or ``class``, an ``except``
+    clause, a ``match`` capture, or a ``nonlocal`` in a scope nested in it.
+    Nested scopes are searched as well, which errs on the side of a report.
+    """
+    for node in ast.walk(function_node):
+        bound: tuple[Any, ...]
+        if isinstance(node, ast.Name):
+            bound = () if isinstance(node.ctx, ast.Load) else (node.id,)
+        elif isinstance(node, ast.alias):
+            bound = (node.asname or node.name.partition(".")[0],)
+        else:
+            bound = (
+                getattr(node, "name", None),  # def, class, except, match capture
+                getattr(node, "rest", None),  # the rest of a match mapping
+                *getattr(node, "names", ()),  # global, nonlocal
+            )
+        if not names.isdisjoint(bound):
+            return True
+    return False
+
+
+def _is_the_builtin(function: Any, name: str) -> bool:
+    """Whether ``name`` in the body of ``function`` can only be the builtin of that name.
+
+    It is not when an enclosing function or the module defines the name. A
+    binding inside the function itself is ``_binds_anew``'s to find.
+    """
+    code = getattr(function, "__code__", None)
+    module_names = getattr(function, "__globals__", None)
+    if code is None or module_names is None:
+        return False
+    return name not in code.co_freevars and name not in module_names
+
+
 def _base_calls(init: Any, klass: type) -> list[_Call] | None:
     """The ``super().__init__(...)`` calls of ``init``, the constructor of ``klass``.
 
@@ -370,10 +425,11 @@ def _base_calls(init: Any, klass: type) -> list[_Call] | None:
     ``__init__`` in any other way: a base called by name, ``super`` anchored on
     another class, a positional argument, a constructor kept under another
     name or named in a string (``getattr(super(), "__init__")``). ``None`` as
-    well when the constructor assigns to its own ``*args``, which are then no
-    longer known to be empty. What such a constructor passes behind its class
-    is not guessed. Functions and classes defined inside the constructor are
-    not read.
+    well when a name the call is read by does not mean what it says: the
+    constructor binds its receiver, its own ``*args`` or ``super`` anew, or
+    ``super`` is a name of the module or of an enclosing function. What such
+    a constructor passes behind its class is not guessed. Calls in functions
+    and classes defined inside the constructor are not read.
     """
     try:
         tree = ast.parse(textwrap.dedent(inspect.getsource(init)))
@@ -383,6 +439,7 @@ def _base_calls(init: Any, klass: type) -> list[_Call] | None:
         tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)
     ):
         return None
+    function_node = tree.body[0]
 
     function = inspect.unwrap(init)
     parameters = list(inspect.signature(function).parameters.values())
@@ -395,6 +452,11 @@ def _base_calls(init: Any, klass: type) -> list[_Call] | None:
         (p.name for p in parameters if p.kind is inspect.Parameter.VAR_KEYWORD),
         None,
     )
+    taken_at_their_word = {"super", *filter(None, (receiver, own_star))}
+    if _binds_anew(function_node, taken_at_their_word) or not _is_the_builtin(
+        function, "super"
+    ):
+        return None
 
     def is_own_super(node: ast.AST) -> bool:
         """Whether ``node`` is ``super()`` or ``super(klass, <receiver>)``."""
@@ -407,11 +469,15 @@ def _base_calls(init: Any, klass: type) -> list[_Call] | None:
             return False
         if not node.args:
             return True
+        if len(node.args) != 2:
+            return False
+        anchor, instance = node.args
         return (
-            len(node.args) == 2
-            and _named_object(node.args[0], function) is klass
-            and isinstance(node.args[1], ast.Name)
-            and node.args[1].id == receiver
+            isinstance(anchor, ast.Name)
+            and _named_object(anchor, function) is klass
+            and not _binds_anew(function_node, {anchor.id})
+            and isinstance(instance, ast.Name)
+            and instance.id == receiver
         )
 
     def is_own_star(node: ast.AST) -> bool:
@@ -422,15 +488,9 @@ def _base_calls(init: Any, klass: type) -> list[_Call] | None:
             and node.value.id == own_star
         )
 
-    scope = list(_own_scope_nodes(tree.body[0]))
+    scope = list(_own_scope_nodes(function_node))
     if any(
-        (isinstance(node, ast.Constant) and node.value == "__init__")
-        or (
-            isinstance(node, ast.Name)
-            and node.id == own_star
-            and not isinstance(node.ctx, ast.Load)
-        )
-        for node in scope
+        isinstance(node, ast.Constant) and node.value == "__init__" for node in scope
     ):
         return None
     call_of = {id(node.func): node for node in scope if isinstance(node, ast.Call)}
@@ -465,29 +525,25 @@ def _unpacked_keywords(
     """What a ``**value`` in a call passes: its written-out keys, and two flags.
 
     The first flag says that the value is the constructor's own ``**kwargs``,
-    the second that it is something the source does not settle. A mapping
-    written out flat is read: ``{"a": 1}`` and ``dict(a=1)``. Anything else is
-    not, which includes a mapping with another one spread inside it: there the
-    order decides which key wins (``{"a": 1, **kwargs}`` leaves ``a`` to the
-    caller, ``{**kwargs, "a": 1}`` does not), and that is not guessed.
+    the second that it is something the source does not settle. One mapping is
+    read: the literal with its keys written out flat, ``{"a": 1}``. Anything
+    else is not. That includes a call such as ``dict(a=1)``, since what the
+    name stands for is not the text's to say, and a mapping with another one
+    spread inside it: there the order decides which key wins
+    (``{"a": 1, **kwargs}`` leaves ``a`` to the caller, ``{**kwargs, "a": 1}``
+    does not), and that is not guessed.
     """
     if isinstance(node, ast.Name) and node.id == own_kwargs:
         return set(), True, False
-    written: list[Any] | None = None  # a key that is no text stands for a spread
-    if isinstance(node, ast.Dict):
-        written = [
-            key.value if isinstance(key, ast.Constant) else None for key in node.keys
-        ]
-    elif (
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "dict"
-        and not node.args
-    ):
-        written = [keyword.arg for keyword in node.keywords]
-    if written is None or not all(isinstance(key, str) for key in written):
+    if not isinstance(node, ast.Dict):
         return set(), False, True
-    return set(written), False, False
+    written: set[str] = set()
+    for key in node.keys:
+        # A key that is no text stands for a spread or a computed key.
+        if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
+            return set(), False, True
+        written.add(key.value)
+    return written, False, False
 
 
 # ---------------------------------------------------------------------------
@@ -531,6 +587,37 @@ def _merged_hparam_specs(classes: list[type]) -> dict[str, dict[str, Any]]:
                 else:
                     current[key] = value
     return merged
+
+
+def _validate_declaration_shapes(classes: list[type]) -> None:
+    """``HPARAM_SPECS`` and ``HPARAM_EXCLUDE`` of each class must have the shape they are read in.
+
+    A declaration of another shape would otherwise fail somewhere inside the
+    derivation with an error that reads like a class that cannot be described,
+    which ``emit_metadata`` skips unless it runs with ``--strict``.
+    """
+    for klass in classes:
+        specs = klass.__dict__.get("HPARAM_SPECS")
+        if specs is not None and not isinstance(specs, ABCMapping):
+            raise HparamDeclarationError(
+                f"{klass.__name__}.HPARAM_SPECS has to be a mapping from a parameter "
+                f"name to its fields, not a {type(specs).__name__}."
+            )
+        for name, fields in (specs or {}).items():
+            if not isinstance(fields, ABCMapping):
+                raise HparamDeclarationError(
+                    f"{klass.__name__}.HPARAM_SPECS[{name!r}] has to be a mapping with "
+                    f"keys from {sorted(_ALLOWED_SPEC_KEYS)}, not a "
+                    f"{type(fields).__name__}."
+                )
+        exclude = klass.__dict__.get("HPARAM_EXCLUDE")
+        if exclude is not None and not isinstance(
+            exclude, (set, frozenset, list, tuple)
+        ):
+            raise HparamDeclarationError(
+                f"{klass.__name__}.HPARAM_EXCLUDE has to be a set, list or tuple of "
+                f"parameter names, not a {type(exclude).__name__}."
+            )
 
 
 def _validate_declared_names(classes: list[type], declared_names: set[str]) -> None:
@@ -657,13 +744,13 @@ def _resolve_list_shaped(
 
 
 def _allows_none(annotation: Any) -> bool:
-    """Whether ``annotation`` admits ``None``: ``Any``, ``None``, a union or ``Literal`` with it."""
+    """Whether ``annotation`` admits ``None``: ``Any``, ``None``, a ``Literal`` with it, a union with such a member."""
     unwrapped = _unwrap_annotated(annotation)
     if unwrapped is Any or unwrapped is type(None):
         return True
     members = _is_union(unwrapped)
     if members is not None:
-        return type(None) in members
+        return any(_allows_none(member) for member in members)
     return get_origin(unwrapped) is Literal and None in get_args(unwrapped)
 
 
@@ -976,9 +1063,10 @@ def derive_hparam_specs(node_class: type) -> DerivedHparams:
     and ``_verdict``): it is never offered on a guess.
 
     Raises :class:`HparamDeclarationError` when ``HPARAM_SPECS`` or
-    ``HPARAM_EXCLUDE`` of a class in the chain names a parameter no
-    constructor of the chain takes, or sets something no spec can hold,
-    and ``TypeError`` for a constructor that is a static or class method.
+    ``HPARAM_EXCLUDE`` of a class in the chain has another shape than the
+    one it is read in, names a parameter no constructor of the chain takes,
+    or sets something no spec can hold, and ``TypeError`` for a constructor
+    that is a static or class method.
 
     Returns the specs in signature order (the leaf class's own parameters
     first) and the names of parameters no :class:`HparamSpec` could be built
@@ -989,6 +1077,7 @@ def derive_hparam_specs(node_class: type) -> DerivedHparams:
     walked = _walk_classes(node_class, stop_at=Node)
     classes = [klass for klass, _ in walked]
     inits = [(klass, init) for klass, init in walked if init is not None]
+    _validate_declaration_shapes(classes)
     excluded = _united_exclude(classes)
 
     # Every parameter a constructor of the chain declares, before anything is
@@ -1010,10 +1099,15 @@ def derive_hparam_specs(node_class: type) -> DerivedHparams:
         if init is None or not behind:
             continue
         calls = _base_calls(init, klass)
+        receiver = _keyword_receiver(init)
         for later in behind:
             kept = []
             for param in own_params[later]:
                 verdict = _verdict(calls, param.name)
+                if verdict == "free" and param.name == receiver:
+                    # The keyword never gets past this constructor: it is taken
+                    # for the receiver, which already has its value.
+                    verdict = "open"
                 if verdict == "free":
                     kept.append(param)
                 elif verdict == "open":
@@ -1100,7 +1194,7 @@ def _apply_override(
             )
     try:
         return HparamSpec(**data)
-    except ValueError as error:
+    except (ValueError, TypeError) as error:
         reason = next(
             (line.strip() for line in str(error).splitlines()[1:]), str(error)
         )

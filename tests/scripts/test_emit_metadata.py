@@ -474,17 +474,45 @@ class WrongDeclarationNode(Node):
 
 
 @pytest.mark.parametrize("check", [False, True])
-def test_emit_fails_on_a_wrong_declaration_without_strict(tmp_path, monkeypatch, check):
-    """A misspelt ``HPARAM_SPECS`` name is the class's own mistake, not a missing dependency."""
-    _, manifest = _make_plugin(
-        tmp_path, monkeypatch, _WRONG_DECLARATION_NODE_SOURCE, "WrongDeclarationNode"
+@pytest.mark.parametrize(
+    ("declaration", "named"),
+    [
+        ('{"treshold": {"min": 0.0}}', "treshold"),
+        ('{"threshold": None}', "threshold"),
+    ],
+    ids=["misspelt-name", "entry-that-is-no-mapping"],
+)
+def test_emit_fails_on_a_wrong_declaration_without_strict(
+    tmp_path, monkeypatch, check, declaration, named
+):
+    """A wrong ``HPARAM_SPECS`` is the class's own mistake, not a missing dependency."""
+    source = _WRONG_DECLARATION_NODE_SOURCE.replace(
+        '{"treshold": {"min": 0.0}}', declaration
     )
+    _, manifest = _make_plugin(tmp_path, monkeypatch, source, "WrongDeclarationNode")
     doc = yaml.safe_load(manifest.read_text(encoding="utf-8"))
     doc["capabilities"].append({"class_name": _NODE_FQCN})
     manifest.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    before = manifest.read_text(encoding="utf-8")
 
-    with pytest.raises(RuntimeError, match="WrongDeclarationNode.*treshold"):
+    with pytest.raises(RuntimeError, match=f"WrongDeclarationNode.*{named}"):
         emit(manifest, check=check)
+    assert manifest.read_text(encoding="utf-8") == before
+
+
+def test_float_form_stays_out_of_other_ruamel_writers():
+    """The tool's float form is its own: another round-trip writer keeps ruamel's."""
+    from ruamel.yaml import YAML
+    from ruamel.yaml.representer import RoundTripRepresenter
+
+    from scripts import emit_metadata
+
+    emit_metadata._yaml()
+    registered = RoundTripRepresenter.yaml_representers.get(float)
+    assert registered is not emit_metadata._represent_float
+    buffer = io.StringIO()
+    YAML().dump({"a": 1e-05}, buffer)
+    assert buffer.getvalue() == "a: 1e-05\n"
 
 
 def test_emit_strict_writes_a_manifest_that_has_nothing_to_report(tmp_path: Path):
