@@ -248,6 +248,32 @@ class ValidNode(Node):
         registered = self.session_manager.get_session(session_id).registered_plugins
         assert "closed_plugin" not in registered
 
+    def test_load_plugin_refuses_a_package_source_before_the_plugins_directory(
+        self, tmp_path, monkeypatch
+    ):
+        """The refusal does not depend on what the server's plugins directory holds."""
+        monkeypatch.setenv("CUVIS_PLUGINS_DIR", str(tmp_path))
+        session_id = self.session_manager.create_session()
+        request = cuvis_ai_pb2.LoadPluginRequest(
+            session_id=session_id,
+            manifest=cuvis_ai_pb2.PluginManifest(
+                config_bytes=_manifest_config_bytes(
+                    {
+                        "name": "closed_plugin",
+                        "package_name": "cuvis-ai-closed-samples",
+                        "version": "==0.1.0",
+                        "index": "cubert-closed",
+                        "capabilities": [
+                            {"class_name": "closed.pkg.Node", "hparams": {}}
+                        ],
+                    }
+                )
+            ),
+        )
+        response = self.plugin_service.load_plugin(request, self.mock_context)
+        assert "cannot install a plugin from a package index" in response.error
+        self.mock_context.set_code.assert_not_called()
+
     def test_load_plugin_invalid_session(self):
         """Test loading a plugin with non-existent session."""
         # Create request with invalid session_id. The session guard fires

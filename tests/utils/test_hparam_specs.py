@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import subprocess
 import sys
 from enum import Enum
@@ -625,6 +626,23 @@ def test_str_or_enum_union_with_a_third_member_is_json():
     assert derived.specs == {"value": HparamSpec(type="json", default="red")}
 
 
+def test_parameter_that_takes_anything_is_nullable():
+    """``Any`` and ``None`` admit ``None``, with or without a default."""
+
+    class TakesAnything(_StopBase):
+        def __init__(
+            self, value: Any, fixed: Any = 3, nothing: None = None, **kwargs: Any
+        ) -> None:
+            super().__init__(**kwargs)
+
+    derived = derive_hparam_specs(TakesAnything)
+    assert derived.specs == {
+        "value": HparamSpec(type="json", required=True, nullable=True),
+        "fixed": HparamSpec(type="json", default=3, nullable=True),
+        "nothing": HparamSpec(type="json", default=None, nullable=True),
+    }
+
+
 def test_nullable_without_default():
     derived = derive_hparam_specs(Nullable)
     assert derived.specs == {
@@ -1031,17 +1049,15 @@ class OverrideRefusedByChoiceMismatch(_StopBase):
         super().__init__(**kwargs)
 
 
-def test_hparam_specs_override_refused_by_schema_is_not_described():
-    """An HPARAM_SPECS override the schema refuses drops the parameter, no crash."""
-    derived = derive_hparam_specs(OverrideRefusedByBounds)
-    assert derived.not_described == ("level",)
-    assert "level" not in derived.specs
+def test_hparam_specs_override_that_does_not_fit_the_default_raises():
+    """A ``min`` above the parameter's own default is a mistake in the declaration."""
+    with pytest.raises(HparamDeclarationError, match="HPARAM_SPECS.*'level'"):
+        derive_hparam_specs(OverrideRefusedByBounds)
 
 
-def test_hparam_specs_override_choice_mismatch_is_not_described():
-    derived = derive_hparam_specs(OverrideRefusedByChoiceMismatch)
-    assert derived.not_described == ("mode",)
-    assert "mode" not in derived.specs
+def test_hparam_specs_choices_that_leave_out_the_default_raise():
+    with pytest.raises(HparamDeclarationError, match="HPARAM_SPECS.*'mode'"):
+        derive_hparam_specs(OverrideRefusedByChoiceMismatch)
 
 
 # ---------------------------------------------------------------------------
@@ -1209,6 +1225,18 @@ def test_receiver_is_left_out_whatever_it_is_called():
     assert derived.specs == {"x": HparamSpec(type="int", default=1)}
 
 
+@pytest.mark.parametrize("wrapper", [staticmethod, classmethod])
+def test_constructor_that_is_no_plain_method_cannot_be_read(wrapper):
+    """Its first parameter is no receiver, so the signature cannot be read as usual."""
+
+    def init(width: int = 2) -> None:
+        pass
+
+    odd = type("OddConstructor", (_StopBase,), {"__init__": wrapper(init)})
+    with pytest.raises(TypeError, match="OddConstructor.__init__"):
+        derive_hparam_specs(odd)
+
+
 def test_two_argument_super_on_the_own_class_is_a_plain_super_call():
     class OwnAnchor(ThreeNames):
         def __init__(self, own: int = 0, **kwargs: Any) -> None:
@@ -1354,6 +1382,20 @@ class CallsAnotherObjectsConstructor(ThreeNames):
         super().__init__(**kwargs)
 
 
+class NamesTheConstructorInAString(ThreeNames):
+    def __init__(self, own: int = 0, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        getattr(super(), "__init__")(a=1, **kwargs)
+
+
+class RebindsItsArgs(ThreeNames):
+    """``*args`` is empty on entry, and no longer when it is passed on."""
+
+    def __init__(self, own: int = 0, *args: Any, **kwargs: Any) -> None:
+        args = (1, *args)
+        super().__init__(*args, **kwargs)
+
+
 def _calls_through_an_alias_from_outside() -> type:
     alias = ThreeNames
 
@@ -1379,6 +1421,8 @@ def _calls_through_an_alias_from_outside() -> type:
         (GivesSuperAnotherReceiver, ("a", "b", "c")),
         (KeepsTheConstructorUnderAnotherName, ("a", "b", "c")),
         (CallsAnotherObjectsConstructor, ("a", "b", "c")),
+        (NamesTheConstructorInAString, ("a", "b", "c")),
+        (RebindsItsArgs, ("a", "b", "c")),
         (_calls_through_an_alias_from_outside(), ("a", "b", "c")),
     ],
     ids=lambda value: getattr(value, "__name__", None),
@@ -1731,6 +1775,28 @@ def test_numpy_docstring_description():
     assert derived.specs["alpha"].description == "The class-level description."
 
 
+def test_parameters_section_wins_over_an_attributes_section_before_it():
+    class AttributesFirst(_StopBase):
+        """Documents its state before its parameters.
+
+        Attributes
+        ----------
+        threshold : float
+            The value after calibration.
+
+        Parameters
+        ----------
+        threshold : float
+            The starting value.
+        """
+
+        def __init__(self, threshold: float = 0.5, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+
+    derived = derive_hparam_specs(AttributesFirst)
+    assert derived.specs["threshold"].description == "The starting value."
+
+
 def test_init_docstring_wins_over_class_docstring():
     derived = derive_hparam_specs(InitWinsDocstring)
     assert derived.specs["beta"].description == "The __init__ description wins."
@@ -1863,5 +1929,5 @@ def test_module_imports_without_torch_or_node():
 def test_derived_hparams_is_frozen_dataclass():
     derived = derive_hparam_specs(Scalars)
     assert isinstance(derived, DerivedHparams)
-    with pytest.raises(Exception):
+    with pytest.raises(dataclasses.FrozenInstanceError):
         derived.specs = {}  # type: ignore[misc]

@@ -77,6 +77,7 @@ def doc_summary_for(cls: type) -> str:
 # sections and Google "Args:" sections, a small parser over inspect.getdoc.
 # ---------------------------------------------------------------------------
 _NUMPY_SECTION_RE = re.compile(r"^(Parameters|Attributes)\s*\n-{3,}\s*$", re.MULTILINE)
+_NUMPY_PARAMETERS_RE = re.compile(r"^Parameters\s*\n-{3,}\s*$", re.MULTILINE)
 _GOOGLE_ARGS_RE = re.compile(r"^Args:\s*$", re.MULTILINE)
 _GOOGLE_ENTRY_RE = re.compile(
     r"^(?P<names>[^\s:][^:(\n]*?)\s*(?:\([^)]*\))?\s*:\s*(?P<rest>.*)$"
@@ -100,14 +101,17 @@ def _reads_as_prose(text: str) -> bool:
 
 
 def _parse_numpy_section(doc: str) -> dict[str, str]:
-    """Parse a numpy-style ``Parameters``/``Attributes`` section.
+    """Parse a numpy-style ``Parameters`` section, or ``Attributes`` where there is none.
 
+    ``Parameters`` is the section that describes what the constructor takes;
+    ``Attributes`` describes the object's state and only stands in for a
+    docstring without a ``Parameters`` section, wherever it sits.
     Each entry is an unindented ``name : type`` (or ``a, b : type`` line,
     shared description) followed by an indented body; the body's first
     paragraph is the description.
     """
     descriptions: dict[str, str] = {}
-    match = _NUMPY_SECTION_RE.search(doc)
+    match = _NUMPY_PARAMETERS_RE.search(doc) or _NUMPY_SECTION_RE.search(doc)
     if not match:
         return descriptions
     lines = doc[match.end() :].splitlines()
@@ -282,6 +286,11 @@ def _walk_classes(node_class: type, stop_at: type) -> list[tuple[type, Any]]:
             ):
                 break
         own = _own_init(klass)
+        if isinstance(own, (staticmethod, classmethod)):
+            raise TypeError(
+                f"{klass.__name__}.__init__ is a {type(own).__name__}: its first "
+                "parameter is no receiver, so its parameters cannot be read."
+            )
         walked.append((klass, own))
         if own is not None and not _accepts_var_keyword(own):
             break
@@ -360,8 +369,11 @@ def _base_calls(init: Any, klass: type) -> list[_Call] | None:
     ``None`` when the source cannot be read, and when the constructor names an
     ``__init__`` in any other way: a base called by name, ``super`` anchored on
     another class, a positional argument, a constructor kept under another
-    name. What such a constructor passes behind its class is not guessed.
-    Functions and classes defined inside the constructor are not read.
+    name or named in a string (``getattr(super(), "__init__")``). ``None`` as
+    well when the constructor assigns to its own ``*args``, which are then no
+    longer known to be empty. What such a constructor passes behind its class
+    is not guessed. Functions and classes defined inside the constructor are
+    not read.
     """
     try:
         tree = ast.parse(textwrap.dedent(inspect.getsource(init)))
@@ -411,6 +423,16 @@ def _base_calls(init: Any, klass: type) -> list[_Call] | None:
         )
 
     scope = list(_own_scope_nodes(tree.body[0]))
+    if any(
+        (isinstance(node, ast.Constant) and node.value == "__init__")
+        or (
+            isinstance(node, ast.Name)
+            and node.id == own_star
+            and not isinstance(node.ctx, ast.Load)
+        )
+        for node in scope
+    ):
+        return None
     call_of = {id(node.func): node for node in scope if isinstance(node, ast.Call)}
     found: list[_Call] = []
     for node in scope:
@@ -635,8 +657,10 @@ def _resolve_list_shaped(
 
 
 def _allows_none(annotation: Any) -> bool:
-    """Whether ``annotation`` is a union with ``None`` or a ``Literal`` that holds it."""
+    """Whether ``annotation`` admits ``None``: ``Any``, ``None``, a union or ``Literal`` with it."""
     unwrapped = _unwrap_annotated(annotation)
+    if unwrapped is Any or unwrapped is type(None):
+        return True
     members = _is_union(unwrapped)
     if members is not None:
         return type(None) in members
@@ -953,7 +977,8 @@ def derive_hparam_specs(node_class: type) -> DerivedHparams:
 
     Raises :class:`HparamDeclarationError` when ``HPARAM_SPECS`` or
     ``HPARAM_EXCLUDE`` of a class in the chain names a parameter no
-    constructor of the chain takes, or sets something no spec can hold.
+    constructor of the chain takes, or sets something no spec can hold,
+    and ``TypeError`` for a constructor that is a static or class method.
 
     Returns the specs in signature order (the leaf class's own parameters
     first) and the names of parameters no :class:`HparamSpec` could be built
@@ -1043,18 +1068,15 @@ def derive_hparam_specs(node_class: type) -> DerivedHparams:
 
 def _apply_override(
     spec: HparamSpec, override: dict[str, Any], name: str, klass: type
-) -> HparamSpec | None:
+) -> HparamSpec:
     """Apply a merged ``HPARAM_SPECS`` entry on top of a derived spec.
 
-    Returns ``None`` when the resulting combination of bounds, choices and
-    default is one the schema itself refuses (an inverted range, a default
-    outside the narrowed bounds, a default that no longer matches a
-    promoted ``enum``'s choices, and so on): that is a per-parameter failure
-    like any other in this module, reported through ``not_described`` rather
-    than raised. A ``choices`` override on a type that can never take
-    choices (``bool``, ``json``) is a different kind of mistake, an
-    irreconcilable declaration rather than a value the schema refuses, and
-    stays a hard :class:`ValueError`.
+    Raises :class:`HparamDeclarationError` when the entry cannot hold: a
+    ``choices`` override on a type that can never take choices (``bool``,
+    ``json``), or a combination of bounds, choices and default the schema
+    refuses (an inverted range, a default outside the narrowed bounds, a
+    default that is none of the choices). Both are mistakes in the
+    declaration, not parameters this module cannot describe.
     """
     data = spec.model_dump(by_alias=True)
     if "description" in override:
@@ -1078,8 +1100,14 @@ def _apply_override(
             )
     try:
         return HparamSpec(**data)
-    except Exception:
-        return None
+    except ValueError as error:
+        reason = next(
+            (line.strip() for line in str(error).splitlines()[1:]), str(error)
+        )
+        raise HparamDeclarationError(
+            f"{klass.__name__}.HPARAM_SPECS[{name!r}] does not fit the parameter: "
+            f"{reason}"
+        ) from error
 
 
 __all__ = [

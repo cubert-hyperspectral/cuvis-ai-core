@@ -290,10 +290,10 @@ def test_emit_check_tells_true_from_one(tmp_path, monkeypatch):
     )
     emit(manifest, check=False)
     text = manifest.read_text(encoding="utf-8")
-    assert "default: 1}" in text
+    assert "default: 1," in text
     assert emit(manifest, check=True) is True
 
-    manifest.write_text(text.replace("default: 1}", "default: true}"), encoding="utf-8")
+    manifest.write_text(text.replace("default: 1,", "default: true,"), encoding="utf-8")
     assert emit(manifest, check=True) is False
 
 
@@ -485,6 +485,45 @@ def test_emit_fails_on_a_wrong_declaration_without_strict(tmp_path, monkeypatch,
 
     with pytest.raises(RuntimeError, match="WrongDeclarationNode.*treshold"):
         emit(manifest, check=check)
+
+
+def test_emit_strict_writes_a_manifest_that_has_nothing_to_report(tmp_path: Path):
+    """``--strict`` changes what fails, not what is written."""
+    manifest = tmp_path / "m.yaml"
+    _write_manifest(manifest, [{"class_name": _NODE_FQCN}])
+    assert emit(manifest, check=False, strict=True) is True
+    entry = yaml.safe_load(manifest.read_text(encoding="utf-8"))["capabilities"][0]
+    assert entry["hparams"] == _NODE_EXPECTED_HPARAMS
+
+
+def test_emit_does_not_write_a_manifest_that_would_not_load(tmp_path, monkeypatch):
+    """A package source has to declare ``hparams`` for every node.
+
+    A node the tool cannot describe in full gets none, so the regenerated
+    manifest would be refused by its own loader. The run fails and the file
+    stays as it was.
+    """
+    package, manifest = _make_plugin_with_bad_param(tmp_path, monkeypatch)
+    manifest.write_text(
+        yaml.safe_dump(
+            {
+                "name": package,
+                "package_name": "cuvis-ai-closed-samples",
+                "version": "==0.1.0",
+                "index": "cubert-closed",
+                "capabilities": [
+                    {"class_name": f"{package}.node.BadParamNode", "hparams": {}}
+                ],
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    before = manifest.read_text(encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="would not load"):
+        emit(manifest, check=False)
+    assert manifest.read_text(encoding="utf-8") == before
 
 
 def test_yaml_writer_keeps_fresh_plain_lists_inline():

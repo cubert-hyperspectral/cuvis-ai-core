@@ -314,7 +314,9 @@ deciding whether to show a bare node or an unconfigurable one). It is `true` whe
 Each `HparamSpec.default_json` and `choices_json` entry is standard JSON, so the original type
 survives the round trip (a default written as `1.0` stays `1.0` and one written as `1` stays `1`,
 whatever the parameter's `type` is; a string choice stays quoted): `json.loads(hp.default_json)`
-recovers the Python value, and `default_json == ""` means no default.
+recovers the Python value. An empty `default_json` means there is no value to decode: read it
+together with `required`. With `required=true` the parameter has no default; with
+`required=false` its default is `None` (the parameter is then `nullable`).
 
 ---
 

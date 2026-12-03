@@ -71,7 +71,8 @@ from the signature's annotations (`int`, `float`, `bool`, `str`, `Path`, an `Enu
 else as `json`), defaults converted to JSON-safe values (an enum member to its value, a `Path` to
 text with forward slashes on every platform, a tuple to a list), and a description taken from the
 class's or the `__init__` method's own
-docstring (a numpy-style `Parameters`/`Attributes` section or a Google-style `Args:` section). A
+docstring (a numpy-style `Parameters` section, `Attributes` where there is none, or a Google-style
+`Args:` section). A parameter whose annotation admits `None` (`X | None`, `Any`) is `nullable`. A
 node has to accept its own defaults in that JSON form, since it is the form a pipeline YAML carries:
 a constructor that needs the enum member, the `Path` or the tuple itself converts the value it is
 given. A parameter whose type cannot be turned into any of the above, not even `json`, is printed
@@ -97,12 +98,14 @@ offers: `description`, `min`, `max` and `choices` override the derived value; `c
 `str`/`int`/`float` parameter promotes it to `enum`. Both are read when deriving specs for a
 builtin node (the gRPC catalog) and for a plugin node (`emit_metadata.py`). A name in either
 attribute that no constructor of the class's chain takes is an error, so a misspelt name does not
-pass unnoticed.
+pass unnoticed. So is an `HPARAM_SPECS` entry that does not fit its parameter: a `min` above the
+parameter's default, or `choices` that leave the default out.
 
 A parameter of a base class is offered only when a caller can set it. The derivation reads that
 from the `super().__init__(...)` calls of each constructor in front of it (also written
 `super(MyNode, self).__init__(...)`), with keyword arguments and `**kwargs`. The constructor's own
-`*args` may be passed on as well; they are empty, since a node is built from keywords.
+`*args` may be passed on as well; they are empty, since a node is built from keywords (a
+constructor that assigns to them is reported).
 
 - Offered: every such call passes `**kwargs` on and leaves the parameter unbound. This is the usual
   `super().__init__(..., **kwargs)`.
@@ -112,7 +115,8 @@ from the `super().__init__(...)` calls of each constructor in front of it (also 
 - Reported: everything else. The derivation never guesses, so such a parameter is not offered and
   is printed as "not described", and `--strict` fails on it. That covers every other way to reach
   a base constructor (`Base.__init__(self, ...)`, `super` anchored on another class, a positional
-  argument, a constructor kept under another name), a mapping unpacked into the call that is not
+  argument, a constructor kept under another name or named in a string such as
+  `getattr(super(), "__init__")`), a mapping unpacked into the call that is not
   written out flat there (a name, a call, or a mapping with another one spread inside, where the
   order decides which key wins), two calls that disagree (one in each branch of an `if`), a
   constructor without a base call, and a constructor whose source cannot be read.
@@ -129,7 +133,9 @@ nor reports:
   decorator that does not keep the signature (`functools.wraps` keeps it). It is not offered; put
   it in the signature.
 
-`HPARAM_EXCLUDE` also silences a report for a parameter that is not meant to be set.
+`HPARAM_EXCLUDE` also silences a report for a parameter that is not meant to be set. A
+constructor that is a static or class method cannot be read at all: the derivation fails for
+that class.
 
 The `capabilities` list **is** the plugin's node catalog: the server enumerates it for the node
 palette without importing any plugin code.
@@ -336,8 +342,11 @@ into a hard failure instead, naming the class and, for
 an undescribable parameter, the parameter too: use it in release CI once every plugin's node
 classes are expected to fully introspect. A manifest whose node classes all fail to import is
 refused in either mode, since nothing would be left to write or to compare. So is a class whose
-`HPARAM_SPECS` or `HPARAM_EXCLUDE` names a parameter its constructors do not take: that is a
-mistake in the class, not a missing dependency. `data_module` entries
+`HPARAM_SPECS` or `HPARAM_EXCLUDE` is wrong (a name its constructors do not take, an entry that
+does not fit its parameter): that is a mistake in the class, not a missing dependency. The tool
+also never writes a manifest its own loader would refuse: a package-source manifest, which has
+to declare `hparams` for every node, fails the run and stays as it was when one of its nodes
+cannot be described in full. `data_module` entries
 carry no palette metadata and are left untouched.
 
 ## See also

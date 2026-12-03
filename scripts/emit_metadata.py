@@ -27,9 +27,9 @@ live node specs or the live weight declarations). By default a class that
 fails to import or derive is skipped with a warning, and a node with a
 parameter ``derive_hparam_specs`` cannot describe gets no ``hparams`` at all;
 ``--strict`` turns either into a hard failure instead, in both write and
-check mode. A class whose ``HPARAM_SPECS``
-or ``HPARAM_EXCLUDE`` names a parameter its constructors do not take fails
-the run in every mode.
+check mode. A class whose ``HPARAM_SPECS`` or ``HPARAM_EXCLUDE`` is wrong
+fails the run in every mode, and a regenerated manifest that its own loader
+would refuse is never written.
 
 Usage::
 
@@ -48,6 +48,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import inspect
+import io
 import json
 import math
 import sys
@@ -75,6 +76,7 @@ from cuvis_ai_schemas.plugin import (
     NodePortSpec,
     PluginCapabilityEntry,
     PluginWeightEntry,
+    parse_plugin_manifest,
 )
 
 
@@ -575,6 +577,8 @@ def emit(
     parameter, the parameter too. A class whose ``HPARAM_SPECS``
     or ``HPARAM_EXCLUDE`` is wrong (``HparamDeclarationError``) fails the run
     in every mode: it is a mistake in the class, not a missing dependency.
+    A regenerated manifest that would not load (a package source whose node
+    got no ``hparams``) raises before anything is written.
     """
     yaml_rt = _yaml()
     text = manifest_path.read_text(encoding="utf-8")
@@ -703,8 +707,20 @@ def emit(
             position = list(doc.keys()).index("capabilities") + 1
             doc.insert(position, "weights", new_weights)
 
+    # A manifest its own loader refuses must not replace one that loads: a
+    # package source, say, whose node lost its ``hparams`` above.
+    buffer = io.StringIO()
+    yaml_rt.dump(doc, buffer)
+    new_text = buffer.getvalue()
+    try:
+        parse_plugin_manifest(yaml.safe_load(new_text))
+    except ValueError as exc:
+        raise RuntimeError(
+            f"{manifest_path}: the regenerated manifest would not load, nothing was "
+            f"written: {exc}"
+        ) from exc
     with manifest_path.open("w", encoding="utf-8") as f:
-        yaml_rt.dump(doc, f)
+        f.write(new_text)
     weights_note = (
         f", {len(fresh_weights)} weight(s)" if fresh_weights is not None else ""
     )
