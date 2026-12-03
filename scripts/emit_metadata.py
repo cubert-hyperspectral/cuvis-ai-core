@@ -46,6 +46,7 @@ import argparse
 import importlib
 import inspect
 import json
+import math
 import sys
 from collections.abc import Iterable, Sequence
 from pathlib import Path
@@ -238,6 +239,15 @@ def _entry_from_class(
 def _plainify(value: Any) -> Any:
     """ruamel CommentedMap/Seq/ScalarString → plain dict/list/str."""
     return json.loads(json.dumps(value))
+
+
+def _canonical_json(entry: PluginCapabilityEntry) -> str:
+    """The entry as JSON text with sorted keys, for the drift check.
+
+    Model equality takes ``true`` for ``1`` and ``1`` for ``1.0``; as text the
+    types count, and with sorted keys the order of a mapping's keys does not.
+    """
+    return json.dumps(entry.model_dump(mode="json", by_alias=True), sort_keys=True)
 
 
 def _is_node_entry(item: Any) -> bool:
@@ -484,6 +494,10 @@ def _yaml1_1_safe_float(value: float) -> str:
     hparam default such as ``MinMaxNormalizer``'s ``eps=1e-6`` would otherwise
     come back out of the manifest as text instead of a float.
     """
+    if math.isnan(value):
+        return ".nan"
+    if math.isinf(value):
+        return ".inf" if value > 0 else "-.inf"
     text = repr(value)
     for marker in ("e", "E"):
         if marker in text:
@@ -607,8 +621,7 @@ def emit(
             logger.error(f"{item['class_name']}: the committed entry is invalid: {exc}")
             in_sync = False
             continue
-        # As JSON text: model equality takes true for 1 and 1 for 1.0.
-        if committed.model_dump_json() != fresh.model_dump_json():
+        if _canonical_json(committed) != _canonical_json(fresh):
             in_sync = False
 
     # Weights: the plugin's declaration is the source; the manifest is its projection.

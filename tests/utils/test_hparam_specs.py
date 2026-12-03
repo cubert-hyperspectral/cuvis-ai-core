@@ -1314,9 +1314,83 @@ def test_init_call_on_an_object_that_is_no_base_binds_nothing():
     assert list(derived.specs) == ["own", "a", "b", "c"]
 
 
+class ForwardsArgs(ThreeNames):
+    """Takes nothing itself and passes ``*args`` on."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+
+
+def test_forwarded_var_positional_holds_what_a_class_above_passes():
+    """Only the entry point is built from keywords; a class above may pass positions."""
+
+    class PassesPosition(ForwardsArgs):
+        def __init__(self, own: int = 0, **kwargs: Any) -> None:
+            super().__init__(10, **kwargs)
+
+    derived = derive_hparam_specs(PassesPosition)
+    assert list(derived.specs) == ["own"]
+    PassesPosition(**_spec_defaults(derived))
+
+
+class InheritsThreeNames(ThreeNames):
+    """Defines no constructor: a call on it reaches the one of ``ThreeNames``."""
+
+
+def test_base_called_by_name_that_inherits_its_constructor():
+    class CallsInheriting(InheritsThreeNames):
+        def __init__(self, own: int = 0, **kwargs: Any) -> None:
+            InheritsThreeNames.__init__(self, a=10, **kwargs)
+
+    derived = derive_hparam_specs(CallsInheriting)
+    assert list(derived.specs) == ["own", "b", "c"]
+    CallsInheriting(**_spec_defaults(derived))
+
+
+def test_star_inside_a_starred_tuple_makes_its_length_unknown():
+    class NestedStar(ThreeNames):
+        def __init__(self, dims: list = (20, 30), **kwargs: Any) -> None:
+            super().__init__(*(10, *dims), **kwargs)
+
+    derived = derive_hparam_specs(NestedStar)
+    assert list(derived.specs) == ["dims"]
+    NestedStar(**_spec_defaults(derived))
+
+
+def test_mapping_unpacked_inside_a_written_out_mapping_binds_its_keys():
+    class NestedMapping(ThreeNames):
+        def __init__(self, own: int = 0, **kwargs: Any) -> None:
+            super().__init__(**{"a": 10, **{"b": 20}}, **kwargs)
+
+    derived = derive_hparam_specs(NestedMapping)
+    assert list(derived.specs) == ["own", "c"]
+    NestedMapping(**_spec_defaults(derived))
+
+
+def test_receiver_is_left_out_whatever_it_is_called():
+    class OtherReceiver(_StopBase):
+        def __init__(node, x: int = 1, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+
+    derived = derive_hparam_specs(OtherReceiver)
+    assert derived.not_described == ()
+    assert derived.specs == {"x": HparamSpec(type="int", default=1)}
+
+
 # ---------------------------------------------------------------------------
 # Annotations and defaults at the edges of the type rules
 # ---------------------------------------------------------------------------
+def test_list_whose_items_may_be_none_is_json():
+    """The nullable flag belongs to the whole parameter, not to an item."""
+
+    class NullableItems(_StopBase):
+        def __init__(self, values: list[int | None] = [], **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+
+    derived = derive_hparam_specs(NullableItems)
+    assert derived.specs == {"values": HparamSpec(type="json", default=[])}
+
+
 class JsonValued(Enum):
     """An enum whose values are not scalars, but values JSON carries."""
 

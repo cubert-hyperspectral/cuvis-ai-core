@@ -297,6 +297,62 @@ def test_emit_check_tells_true_from_one(tmp_path, monkeypatch):
     assert emit(manifest, check=True) is False
 
 
+# A node with one parameter of type json and a mapping default.
+_MAPPING_DEFAULT_NODE_SOURCE = """
+from cuvis_ai_core.node.node import Node
+from cuvis_ai_schemas.pipeline import PortSpec
+import torch
+
+
+class MappingDefaultNode(Node):
+    INPUT_SPECS = {"data": PortSpec(dtype=torch.float32, shape=(-1,))}
+    OUTPUT_SPECS = {"out": PortSpec(dtype=torch.float32, shape=(-1,))}
+
+    def __init__(self, table: dict = {"z": 1, "a": 2}, **kwargs):
+        super().__init__(table=table, **kwargs)
+
+    def forward(self, data, **kwargs):
+        return {"out": data}
+"""
+
+
+def test_emit_check_ignores_the_order_of_mapping_keys(tmp_path, monkeypatch):
+    """Two mappings with the same keys and values are the same default."""
+    _, manifest = _make_plugin(
+        tmp_path, monkeypatch, _MAPPING_DEFAULT_NODE_SOURCE, "MappingDefaultNode"
+    )
+    emit(manifest, check=False)
+    text = manifest.read_text(encoding="utf-8")
+    assert "{z: 1, a: 2}" in text
+
+    manifest.write_text(text.replace("{z: 1, a: 2}", "{a: 2, z: 1}"), encoding="utf-8")
+    assert emit(manifest, check=True, strict=True) is True
+
+
+def test_emit_check_without_strict_skips_a_class_that_cannot_be_imported(
+    tmp_path, logged
+):
+    """The documented default: skipped with a warning, the rest is still compared."""
+    manifest = tmp_path / "m.yaml"
+    _write_manifest(
+        manifest,
+        [{"class_name": _NODE_FQCN}, {"class_name": "no_such_package.node.Nope"}],
+    )
+    emit(manifest, check=False)
+
+    assert emit(manifest, check=True) is True
+    assert "no_such_package.node.Nope" in logged.getvalue()
+
+
+def test_float_that_is_not_finite_is_written_the_yaml_1_1_way():
+    from scripts.emit_metadata import _yaml1_1_safe_float
+
+    for value, text in ((float("inf"), ".inf"), (float("-inf"), "-.inf")):
+        assert _yaml1_1_safe_float(value) == text
+        assert yaml.safe_load(text) == value
+    assert _yaml1_1_safe_float(float("nan")) == ".nan"
+
+
 def test_emit_hparams_round_trip_through_load_plugin_manifest(tmp_path: Path):
     """A manifest emit() wrote loads back with hparams equal to the derived specs."""
     manifest = tmp_path / "m.yaml"

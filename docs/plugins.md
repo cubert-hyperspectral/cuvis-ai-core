@@ -95,6 +95,12 @@ offers: `description`, `min`, `max` and `choices` override the derived value; `c
 `str`/`int`/`float` parameter promotes it to `enum`. Both are read when deriving specs for a
 builtin node (the gRPC catalog) and for a plugin node (`emit_metadata.py`).
 
+A parameter a class sets itself when it calls a base constructor is left out, since passing it a
+second time fails. The derivation reads that from the constructor's source: keywords, positional
+arguments and mappings written out in the call. What the source of the call does not show (a
+change to `**kwargs` before they are passed on, a mapping built elsewhere, a decorator that hides
+the constructor's signature) is not derived; `HPARAM_EXCLUDE` is the tool for those.
+
 The `capabilities` list **is** the plugin's node catalog: the server enumerates it for the node
 palette without importing any plugin code.
 

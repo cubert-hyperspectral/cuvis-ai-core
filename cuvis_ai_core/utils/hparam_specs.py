@@ -227,16 +227,16 @@ def _accepts_var_keyword(func: Any) -> bool:
 
 
 def _declared_parameters(init: Any) -> list[inspect.Parameter]:
-    """``init``'s own declared parameters (never ``self``, ``*args``, ``**kwargs``)."""
+    """``init``'s own declared parameters (never the receiver, ``*args``, ``**kwargs``)."""
     try:
         signature = inspect.signature(init)
     except (TypeError, ValueError):
         return []
+    # The receiver is the first parameter, whatever it is called.
     return [
         p
-        for name, p in signature.parameters.items()
-        if name != "self"
-        and p.kind
+        for p in list(signature.parameters.values())[1:]
+        if p.kind
         not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
     ]
 
@@ -277,23 +277,28 @@ _POSITIONAL_KINDS = (
 )
 
 
-def _fixed_by_base_calls(init: Any, later: list[tuple[type, list[str]]]) -> set[str]:
+def _fixed_by_base_calls(
+    init: Any, behind: list[tuple[type, list[str]]], star_may_hold_values: bool
+) -> tuple[set[str], bool]:
     """Names ``init`` binds itself when it calls a constructor behind its own class.
 
-    ``later`` holds the classes behind ``init``'s own, nearest first, each with
-    the names its constructor takes by position. ``super().__init__(...)`` and
+    ``behind`` holds the classes behind ``init``'s own, nearest first, each with
+    the names the constructor a call on it reaches takes by position (its own,
+    or the next one's when it defines none). ``super().__init__(...)`` and
     ``super(Cls, self).__init__(...)`` call the nearest one;
     ``Base.__init__(self, ...)`` calls the one it names, and an ``__init__``
-    call on anything else is no constructor call of the chain. Returns an
-    empty set when the source is unavailable or unparsable: nothing is
-    excluded this way then.
+    call on anything else is no constructor call of the chain.
+    ``star_may_hold_values`` says that a class above passes positional
+    arguments on, so this constructor's own ``*args`` is not known to be empty.
+
+    Returns the bound names and whether a call passes positional arguments
+    on. Both are empty when the source is unavailable or unparsable: nothing
+    is excluded this way then.
     """
-    if not later:
-        return set()
     try:
         tree = ast.parse(textwrap.dedent(inspect.getsource(init)))
     except (OSError, TypeError, SyntaxError):
-        return set()
+        return set(), False
 
     function = inspect.unwrap(init)
     namespace = getattr(function, "__globals__", {})
@@ -313,15 +318,16 @@ def _fixed_by_base_calls(init: Any, later: list[tuple[type, list[str]]]) -> set[
             and isinstance(receiver.func, ast.Name)
             and receiver.func.id == "super"
         ):
-            return later[0][1], 0
+            return behind[0][1], 0
         resolved = _resolve_dotted(receiver, namespace)
         written = getattr(receiver, "attr", getattr(receiver, "id", None))
-        for klass, names in later:
+        for klass, names in behind:
             if klass is resolved or (resolved is None and klass.__name__ == written):
                 return names, 1  # Base.__init__(self, ...) passes self first
         return None
 
     fixed: set[str] = set()
+    passes_positional = False
     for node in ast.walk(tree):
         if (
             isinstance(node, ast.Call)
@@ -331,9 +337,17 @@ def _fixed_by_base_calls(init: Any, later: list[tuple[type, list[str]]]) -> set[
             called = called_names(node.func.value)
             if called is not None:
                 names, skip = called
-                fixed |= _bound_by_position(node.args[skip:], names, own_star)
-                fixed |= _bound_by_keyword(node.keywords)
-    return fixed
+                bound, positional = _bound_by_position(
+                    node.args[skip:], names, own_star, star_may_hold_values
+                )
+                fixed |= bound
+                passes_positional = passes_positional or positional
+                for keyword in node.keywords:
+                    if keyword.arg is not None:
+                        fixed.add(keyword.arg)
+                    else:
+                        fixed |= _written_out_keys(keyword.value)
+    return fixed, passes_positional
 
 
 def _resolve_dotted(node: ast.AST, namespace: dict[str, Any]) -> Any:
@@ -347,51 +361,62 @@ def _resolve_dotted(node: ast.AST, namespace: dict[str, Any]) -> Any:
 
 
 def _bound_by_position(
-    args: list[ast.expr], names: list[str], own_star: str | None
-) -> set[str]:
-    """The names positional call arguments land on.
+    args: list[ast.expr],
+    names: list[str],
+    own_star: str | None,
+    star_may_hold_values: bool,
+) -> tuple[set[str], bool]:
+    """The names positional call arguments land on, and whether any is passed.
 
-    A starred tuple or list counts its items. The calling constructor's own
-    ``*args`` is empty, since a node is built from keywords. Behind any other
-    starred value the positions are unknown, so every remaining name counts.
+    A starred tuple or list written out in the call counts its items. The
+    calling constructor's own ``*args`` is empty when it is the entry point,
+    since a node is built from keywords. Where the number of values is not
+    known (any other starred value, or the constructor's own ``*args`` below
+    a class that passes positions on), every remaining name counts.
     """
     bound: set[str] = set()
     position = 0
     for arg in args:
-        if not isinstance(arg, ast.Starred):
-            count = 1
-        elif isinstance(arg.value, (ast.Tuple, ast.List)):
-            count = len(arg.value.elts)
-        elif isinstance(arg.value, ast.Name) and arg.value.id == own_star:
-            continue
-        else:
+        count: int | None = 1
+        if isinstance(arg, ast.Starred):
+            value = arg.value
+            if isinstance(value, (ast.Tuple, ast.List)):
+                starred_inside = any(isinstance(e, ast.Starred) for e in value.elts)
+                count = None if starred_inside else len(value.elts)
+            elif isinstance(value, ast.Name) and value.id == own_star:
+                count = None if star_may_hold_values else 0
+            else:
+                count = None
+        if count is None:
             bound.update(names[position:])
-            break
+            return bound, True
         bound.update(names[position : position + count])
         position += count
-    return bound
+    return bound, position > 0
 
 
-def _bound_by_keyword(keywords: list[ast.keyword]) -> set[str]:
-    """The names keyword call arguments bind, ``**{"a": 1}`` and ``**dict(a=1)`` included."""
-    bound: set[str] = set()
-    for keyword in keywords:
-        value = keyword.value
-        if keyword.arg is not None:
-            bound.add(keyword.arg)
-        elif isinstance(value, ast.Dict):
-            bound.update(
-                key.value
-                for key in value.keys
-                if isinstance(key, ast.Constant) and isinstance(key.value, str)
-            )
-        elif (
-            isinstance(value, ast.Call)
-            and isinstance(value.func, ast.Name)
-            and value.func.id == "dict"
-        ):
-            bound.update(item.arg for item in value.keywords if item.arg is not None)
-    return bound
+def _written_out_keys(node: ast.AST) -> set[str]:
+    """The keys of a mapping written out in a call: ``{"a": 1}``, ``dict(a=1)``, nested ones too."""
+    keys: set[str] = set()
+    if isinstance(node, ast.Dict):
+        for key, value in zip(node.keys, node.values, strict=True):
+            if key is None:  # a mapping unpacked inside the literal
+                keys |= _written_out_keys(value)
+            elif isinstance(key, ast.Constant) and isinstance(key.value, str):
+                keys.add(key.value)
+    elif (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "dict"
+    ):
+        for arg in node.args:
+            keys |= _written_out_keys(arg)
+        for keyword in node.keywords:
+            if keyword.arg is not None:
+                keys.add(keyword.arg)
+            else:
+                keys |= _written_out_keys(keyword.value)
+    return keys
 
 
 # ---------------------------------------------------------------------------
@@ -533,7 +558,18 @@ def _resolve_list_item(item_annotation: Any) -> _TypeResolution | None:
     inner = _resolve_type(item_annotation)
     if inner.kind in ("unsupported", "json") or inner.is_list:
         return None
+    if _allows_none(item_annotation):
+        return None  # the nullable flag is the whole parameter's, not an item's
     return inner
+
+
+def _allows_none(annotation: Any) -> bool:
+    """Whether ``annotation`` is a union with ``None`` or a ``Literal`` that holds it."""
+    unwrapped = _unwrap_annotated(annotation)
+    members = _is_union(unwrapped)
+    if members is not None:
+        return type(None) in members
+    return get_origin(unwrapped) is Literal and None in get_args(unwrapped)
 
 
 def _resolve_type(annotation: Any) -> _TypeResolution:  # noqa: PLR0911
@@ -782,11 +818,7 @@ def _describe_parameter(
 
     if annotation_known:
         resolution = _resolve_type(annotation)
-        unwrapped = _unwrap_annotated(annotation)
-        members = _is_union(unwrapped)
-        if (members is not None and type(None) in members) or (
-            get_origin(unwrapped) is Literal and None in get_args(unwrapped)
-        ):
+        if _allows_none(annotation):
             nullable = True
     else:
         resolution = _TypeResolution(kind="unsupported")
@@ -888,17 +920,30 @@ def derive_hparam_specs(node_class: type) -> DerivedHparams:
     # A name a class fixes in its super().__init__ call cannot be passed by a
     # caller any more: a second value for it would reach the same constructor.
     # That holds for every class behind the call, not only for the next one.
+    # A call on a class reaches its own constructor, or the next one behind
+    # it when it defines none.
+    reached: dict[type, list[str]] = {}
+    names: list[str] = []
+    for klass, init in reversed(walked):
+        if init is not None:
+            names = [p.name for p in declared[klass] if p.kind in _POSITIONAL_KINDS]
+        reached[klass] = names
+
     own_params = {klass: list(params) for klass, params in declared.items()}
-    for index, (_, init) in enumerate(inits[:-1]):
-        later = [
-            (klass, [p.name for p in declared[klass] if p.kind in _POSITIONAL_KINDS])
-            for klass, _ in inits[index + 1 :]
-        ]
-        fixed = _fixed_by_base_calls(init, later)
-        for later_klass, _ in later:
-            own_params[later_klass] = [
-                p for p in own_params[later_klass] if p.name not in fixed
-            ]
+    positions_passed_on = False
+    for index, (_, init) in enumerate(walked):
+        behind = [(klass, reached[klass]) for klass, _ in walked[index + 1 :]]
+        if init is None or not behind:
+            continue
+        fixed, passes_positional = _fixed_by_base_calls(
+            init, behind, positions_passed_on
+        )
+        positions_passed_on = positions_passed_on or passes_positional
+        for later_klass, _ in behind:
+            if later_klass in own_params:
+                own_params[later_klass] = [
+                    p for p in own_params[later_klass] if p.name not in fixed
+                ]
 
     # Signature order, leaf first. On a repeated name the subclass's own
     # declaration is the one a caller reaches, so it is the one described.
