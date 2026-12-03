@@ -1041,6 +1041,40 @@ def test_unknown_exclude_name_raises():
         derive_hparam_specs(MisspeltExclude)
 
 
+def test_excluding_a_parameter_without_a_default_raises():
+    """A node is built from keywords: a required parameter nobody offers cannot be passed."""
+
+    class ExcludesARequiredParameter(_StopBase):
+        HPARAM_EXCLUDE = ("width",)
+
+        def __init__(self, width: int, **kwargs: Any) -> None:
+            super().__init__()
+
+    with pytest.raises(TypeError, match="width"):
+        ExcludesARequiredParameter()
+    with pytest.raises(
+        HparamDeclarationError, match="ExcludesARequiredParameter.*'width'"
+    ):
+        derive_hparam_specs(ExcludesARequiredParameter)
+
+
+def test_excluding_a_required_base_parameter_the_subclass_supplies_is_fine():
+    class RequiresWidth(_StopBase):
+        def __init__(self, width: int, **kwargs: Any) -> None:
+            super().__init__()
+
+    class SuppliesWidth(RequiresWidth):
+        HPARAM_EXCLUDE = ("width",)
+
+        def __init__(self, own: int = 0, **kwargs: Any) -> None:
+            super().__init__(width=8, **kwargs)
+
+    derived = derive_hparam_specs(SuppliesWidth)
+    assert derived.not_described == ()
+    assert list(derived.specs) == ["own"]
+    SuppliesWidth(**_spec_defaults(derived))
+
+
 @pytest.mark.parametrize(
     ("attribute", "value", "message"),
     [
@@ -2103,6 +2137,56 @@ def test_google_combined_name_list():
     derived = derive_hparam_specs(GoogleCombinedArgs)
     assert derived.specs["a"].description == "Shared description for both."
     assert derived.specs["b"].description == "Shared description for both."
+
+
+def test_description_is_the_first_paragraph_of_a_numpy_entry():
+    class TwoParagraphs(_StopBase):
+        """Documents one parameter at length.
+
+        Parameters
+        ----------
+        transforms : list
+            Ordered list of transform specs,
+            applied one after the other.
+
+            An example that belongs in the reference, not in a form::
+
+                transforms:
+                  - {type: Flip}
+        seed : int
+            Seed of the generator.
+        """
+
+        def __init__(self, transforms: list | None = None, seed: int = 0) -> None:
+            super().__init__()
+
+    derived = derive_hparam_specs(TwoParagraphs)
+    assert derived.specs["transforms"].description == (
+        "Ordered list of transform specs, applied one after the other."
+    )
+    assert derived.specs["seed"].description == "Seed of the generator."
+
+
+def test_description_is_the_first_paragraph_of_a_google_entry():
+    class TwoParagraphs(_StopBase):
+        """Documents one parameter at length.
+
+        Args:
+            transforms: Ordered list of transform specs,
+                applied one after the other.
+
+                An example that belongs in the reference, not in a form.
+            seed: Seed of the generator.
+        """
+
+        def __init__(self, transforms: list | None = None, seed: int = 0) -> None:
+            super().__init__()
+
+    derived = derive_hparam_specs(TwoParagraphs)
+    assert derived.specs["transforms"].description == (
+        "Ordered list of transform specs, applied one after the other."
+    )
+    assert derived.specs["seed"].description == "Seed of the generator."
 
 
 class DescriptionOnTheNameLine(_StopBase):

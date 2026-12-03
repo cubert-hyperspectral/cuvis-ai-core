@@ -72,7 +72,7 @@ else as `json`), defaults converted to JSON-safe values (an enum member to its v
 text with forward slashes on every platform, a tuple to a list), and a description taken from the
 class's or the `__init__` method's own
 docstring (a numpy-style `Parameters` section, `Attributes` where there is none, or a Google-style
-`Args:` section). A parameter whose annotation admits `None` (`X | None`, `Any`, a union with a
+`Args:` section): the first paragraph of the parameter's entry, on one line. A parameter whose annotation admits `None` (`X | None`, `Any`, a union with a
 member that does) is `nullable`. A parameter whose annotation and default contradict each other
 (`threshold: int = 0.5`) is published as `json`: neither the annotated type nor a guessed one would
 be true. A
@@ -104,8 +104,10 @@ attribute that no constructor of the class's chain takes is an error, so a missp
 pass unnoticed. So is an `HPARAM_SPECS` entry that does not fit its parameter (a `min` above the
 parameter's default, or `choices` that leave the default out) and a declaration of another shape:
 `HPARAM_SPECS` is a mapping from a parameter name to a mapping of those four fields, and
-`HPARAM_EXCLUDE` a set, list or tuple of names. An `HPARAM_SPECS` entry for a parameter that is
-excluded, or that a class in front of it binds in its base call, has no effect.
+`HPARAM_EXCLUDE` a set, list or tuple of names. `HPARAM_EXCLUDE` cannot name a parameter without a
+default: a node is built from keywords, so a required parameter has to stay on offer (one that a
+subclass supplies in its base call is not on offer in the first place). An `HPARAM_SPECS` entry for
+a parameter that is excluded, or that a class in front of it binds in its base call, has no effect.
 
 A parameter of a base class is offered only when a caller can set it. The derivation reads that
 from the `super().__init__(...)` calls of each constructor in front of it (also written

@@ -131,6 +131,8 @@ def _parse_numpy_section(doc: str) -> dict[str, str]:
         line = lines[i]
         stripped = line.strip()
         if not stripped:
+            if body_lines:
+                body_lines.append("")  # the paragraph break _collapse cuts at
             i += 1
             continue
         is_indented = line[:1].isspace()
@@ -164,7 +166,8 @@ def _parse_google_args(doc: str) -> dict[str, str]:
 
     Entries look like ``name (type): text`` or ``name: text``, possibly
     naming several comma-separated parameters that share one description,
-    with continuation lines indented further than the entry itself.
+    with continuation lines indented further than the entry itself. The
+    entry's first paragraph is the description.
     """
     descriptions: dict[str, str] = {}
     match = _GOOGLE_ARGS_RE.search(doc)
@@ -188,6 +191,8 @@ def _parse_google_args(doc: str) -> dict[str, str]:
         line = lines[i]
         stripped = line.strip()
         if not stripped:
+            if body_lines:
+                body_lines.append("")  # the paragraph break _collapse cuts at
             i += 1
             continue
         indent = len(line) - len(line.lstrip(" "))
@@ -1101,8 +1106,8 @@ def derive_hparam_specs(node_class: type) -> DerivedHparams:
     Raises :class:`HparamDeclarationError` when ``HPARAM_SPECS`` or
     ``HPARAM_EXCLUDE`` of a class in the chain has another shape than the
     one it is read in, names a parameter no constructor of the chain takes,
-    or sets something no spec can hold, and ``TypeError`` for a constructor
-    that is a static or class method.
+    leaves out a parameter a caller has to pass, or sets something no spec
+    can hold, and ``TypeError`` for a constructor that is no plain method.
 
     Returns the specs in signature order (the leaf class's own parameters
     first) and the names of parameters no :class:`HparamSpec` could be built
@@ -1153,10 +1158,20 @@ def derive_hparam_specs(node_class: type) -> DerivedHparams:
     # Signature order, leaf first. On a repeated name the subclass's own
     # declaration is the one a caller reaches, so it is the one described.
     offered: dict[str, tuple[type, Any, inspect.Parameter]] = {}
+    reached: set[str] = set()
     for klass, init in inits:
         for param in own_params[klass]:
+            if param.name in reached:
+                continue
+            reached.add(param.name)
             if param.name not in excluded:
-                offered.setdefault(param.name, (klass, init, param))
+                offered[param.name] = (klass, init, param)
+            elif param.default is inspect.Parameter.empty:
+                raise HparamDeclarationError(
+                    f"{node_class.__name__} leaves out {param.name!r} with "
+                    f"HPARAM_EXCLUDE, but {klass.__name__}.__init__ gives it no "
+                    "default: a node is built from keywords, so nobody could pass it."
+                )
 
     merged_specs = _merged_hparam_specs(classes)
 
