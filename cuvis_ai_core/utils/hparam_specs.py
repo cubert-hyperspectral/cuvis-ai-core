@@ -81,6 +81,15 @@ def _collapse(text: str) -> str:
     return " ".join(first_para.split())
 
 
+def _reads_as_prose(text: str) -> bool:
+    """Whether the text after ``name :`` is a description, not a numpy type.
+
+    A type is short and has no sentence in it (``int``, ``float, optional``,
+    ``array-like of shape (n, c)``); a description runs longer or ends one.
+    """
+    return len(text.split()) > 6 or text.endswith(".") or ". " in text
+
+
 def _parse_numpy_section(doc: str) -> dict[str, str]:
     """Parse a numpy-style ``Parameters``/``Attributes`` section.
 
@@ -114,7 +123,7 @@ def _parse_numpy_section(doc: str) -> dict[str, str]:
         is_indented = line[:1].isspace()
         is_header = (not is_indented) and ":" in stripped
         if is_header:
-            names_part, _, _ = stripped.partition(":")
+            names_part, _, after_colon = stripped.partition(":")
             names_part = names_part.strip()
             if not _NAME_LIST_RE.match(names_part):
                 # Not actually a "name : type" header; treat defensively as
@@ -122,7 +131,10 @@ def _parse_numpy_section(doc: str) -> dict[str, str]:
                 break
             flush()
             current_names = [n.strip() for n in names_part.split(",")]
-            body_lines = []
+            # numpy puts the type after the colon; some docstrings start the
+            # description there, and it would be lost with the type.
+            after_colon = after_colon.strip()
+            body_lines = [after_colon] if _reads_as_prose(after_colon) else []
             i += 1
             continue
         if not is_indented:

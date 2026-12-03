@@ -1549,6 +1549,42 @@ def test_google_combined_name_list():
     assert derived.specs["b"].description == "Shared description for both."
 
 
+class DescriptionOnTheNameLine(_StopBase):
+    """A numpy section whose entries start their text where numpy puts the type.
+
+    Parameters
+    ----------
+    channels : number of channels of the input grid (spectral bands, or the
+        feature dimension of a deep feature grid).
+    stride : sampling stride of the scoring grid.
+    count : int
+        How many items to keep.
+    ratio : float, optional
+    """
+
+    def __init__(
+        self,
+        channels: int = 1,
+        stride: int = 4,
+        count: int = 3,
+        ratio: float = 0.5,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+
+
+def test_description_that_starts_on_the_name_line_is_kept_whole():
+    derived = derive_hparam_specs(DescriptionOnTheNameLine)
+    assert derived.specs["channels"].description == (
+        "number of channels of the input grid (spectral bands, or the "
+        "feature dimension of a deep feature grid)."
+    )
+    assert derived.specs["stride"].description == "sampling stride of the scoring grid."
+    # A type stays a type: it is no description.
+    assert derived.specs["count"].description == "How many items to keep."
+    assert derived.specs["ratio"].description == ""
+
+
 # ---------------------------------------------------------------------------
 # doc_summary_for
 # ---------------------------------------------------------------------------
