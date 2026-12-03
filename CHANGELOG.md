@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.20.6 - 2026-12-03
 
 - Weight averaging of the trained weights as a training option: `CallbacksConfig.ema_weight_averaging` (cuvis-ai-schemas) adds `EMAWeightAveragingCallback` (`cuvis_ai_core.training.weight_averaging`) to the run's callbacks, ahead of the post-fit step. It averages every trainable parameter and floating-point buffer once per optimizer step, following Lightning's own `EMAWeightAveraging` cadence (`update_every_n_steps`, `update_starting_at_step`, both on the zero-based step index; a batch that only accumulates gradients does not count) and, with `update_starting_at_epoch`, once more at the end of every eligible training epoch, with `average = average * d + live * (1 - d)` and `d = decay * (1 - exp(-n / tau))` (constant `decay` for `decay_warmup_tau` 0); the first update copies the weights. This is `torch.optim.swa_utils.AveragedModel` with `use_buffers=True` and the decay rule of RF-DETR's and Ultralytics' model EMA. The epoch-end update is deferred to the next epoch's start (or to the end of training for the last epoch), with the pending mark saved in the checkpoint, so a checkpoint written at validation end holds the average that was actually validated.
 - With `evaluate_with: averaged` (the default) validation and test run on the average, so the logged metrics and the best-checkpoint choice are the average's; the live weights are put back before each checkpoint is written. At the end of training the average replaces the live weights, and `GradientTrainer.load_best_checkpoint` applies the average saved with the best checkpoint (the callback's checkpoint state), so the post-fit calibration, evaluation and the saved pipeline use the weights the checkpoint was chosen for. With `evaluate_with: live` everything runs on the live weights and the average is only kept in the checkpoints. Without an `ema_weight_averaging` block nothing changes.
+- Accepts cuvis-ai-schemas 0.15 (`>=0.14.4,<0.16`, was `<0.15`). The `ema_weight_averaging` block exists from cuvis-ai-schemas 0.15.0 on; with 0.14.4 installed a trainrun cannot set it (the schema refuses the unknown key), and everything else trains as before.
 
 ## 0.20.5 - 2026-12-02
 
