@@ -190,7 +190,7 @@ class GradientTrainer(pl.LightningModule):
             )
         logger.info("=" * 60)
 
-        self.trainer = self._build_trainer()
+        self.trainer = self._build_trainer(for_fit=True)
         self.trainer.fit(model=self, datamodule=self.datamodule)
 
     def load_best_checkpoint(self) -> CheckpointRestored:
@@ -301,11 +301,11 @@ class GradientTrainer(pl.LightningModule):
             f"Weight average of {path} applied ({state.get('updates')} updates)"
         )
 
-    def _build_trainer(self) -> pl.Trainer:
+    def _build_trainer(self, *, for_fit: bool = False) -> pl.Trainer:
         """Construct a ``pl.Trainer`` from the stored training configuration.
 
-        Used by ``fit()`` and lazily by ``validate()``/``test()`` when no
-        trainer exists in this process yet (evaluating a restored pipeline).
+        Used by ``fit()`` (``for_fit=True``) and lazily by ``validate()``/``test()``
+        when no trainer exists in this process yet (evaluating a restored pipeline).
         """
         config_callbacks = self.training_config.callbacks
 
@@ -369,11 +369,15 @@ class GradientTrainer(pl.LightningModule):
         # a run that picks its best checkpoint by the average's metrics could not put
         # that average back after the fit: the post-fit steps would calibrate, evaluate
         # and save live weights that were never validated.
-        if any(
-            callback.evaluate_with == "averaged" for callback in averaging_callbacks
-        ) and any(
-            isinstance(callback, ModelCheckpoint) and callback.save_weights_only
-            for callback in callbacks
+        if (
+            for_fit
+            and any(
+                callback.evaluate_with == "averaged" for callback in averaging_callbacks
+            )
+            and any(
+                isinstance(callback, ModelCheckpoint) and callback.save_weights_only
+                for callback in callbacks
+            )
         ):
             raise ValueError(
                 "callbacks.ema_weight_averaging with evaluate_with: averaged needs "

@@ -675,3 +675,30 @@ def test_build_trainer_allows_weights_only_checkpoints_with_live_evaluation(tmp_
         mock_trainer_cls.return_value = MagicMock()
         trainer.fit()
     mock_trainer_cls.assert_called_once()
+
+
+@needs_weight_averaging_schema
+@pytest.mark.parametrize("method", ["validate", "test"])
+def test_evaluation_without_a_fit_does_not_refuse_weights_only_checkpoints(
+    tmp_path, method: str
+):
+    """The refusal guards a fit; a standalone validate() or test() (restore-trainrun's
+    validate and test modes) trains and saves nothing, so the same trainrun config
+    evaluates."""
+    from cuvis_ai_schemas.training.callbacks import EMAWeightAveragingConfig
+
+    trainer = _trainer(
+        TrainingConfig(
+            max_epochs=1,
+            callbacks=CallbacksConfig(
+                ema_weight_averaging=EMAWeightAveragingConfig(),
+                checkpoint=ModelCheckpointConfig(
+                    dirpath=str(tmp_path), monitor="val_loss", save_weights_only=True
+                ),
+            ),
+        )
+    )
+    with patch("cuvis_ai_core.training.trainers.pl.Trainer") as mock_trainer_cls:
+        mock_trainer_cls.return_value = MagicMock()
+        getattr(trainer, method)()
+    mock_trainer_cls.assert_called_once()

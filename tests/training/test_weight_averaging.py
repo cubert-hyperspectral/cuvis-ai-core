@@ -86,20 +86,6 @@ def _floats(module) -> dict[str, torch.Tensor]:
     return {k: v.detach().clone() for k, v in tensors_to_average(module).items()}
 
 
-def _state_at_fit_end(monkeypatch) -> list[dict]:
-    """The callback's state as a fit leaves it, read just before teardown drops it."""
-    states: list[dict] = []
-    teardown = EMAWeightAveragingCallback.teardown
-
-    def recording(self, trainer, pl_module, stage):
-        if stage == "fit":
-            states.append(copy.deepcopy(self.state_dict()))
-        teardown(self, trainer, pl_module, stage)
-
-    monkeypatch.setattr(EMAWeightAveragingCallback, "teardown", recording)
-    return states
-
-
 def test_update_matches_averaged_model_with_the_same_rule() -> None:
     decay, tau = 0.993, 100.0
 
@@ -830,14 +816,11 @@ def test_fit_saves_the_average_of_the_best_checkpoint(tmp_path) -> None:
     assert torch.allclose(node.weight.detach().cpu(), saved["averaged"][name])
     live = best["state_dict"][name]
     assert not torch.allclose(saved["averaged"][name], live)
-    # the fit's in-memory average is dropped once the fit ends (teardown)
-    assert callback.averaged == {} and callback.updates == 0
+    assert callback.updates > 0
 
 
 @needs_weight_averaging_schema
-def test_standalone_validate_and_test_use_the_saved_average(
-    tmp_path, monkeypatch
-) -> None:
+def test_standalone_validate_and_test_use_the_saved_average(tmp_path) -> None:
     """A standalone validate()/test() call on a restored checkpoint must see the saved
     average on the pipeline, never a pending update it never runs a training epoch to
     drain."""
@@ -870,11 +853,14 @@ def test_standalone_validate_and_test_use_the_saved_average(
         loss_nodes=[loss],
         training_config=training_config,
     )
-    fit_states = _state_at_fit_end(monkeypatch)
     fit_trainer.fit()
-    (fit_state,) = fit_states
-    weight_name = next(k for k in fit_state["averaged"] if k.endswith("weight"))
-    saved_average = float(fit_state["averaged"][weight_name])
+    fit_callback = next(
+        c
+        for c in fit_trainer.trainer.callbacks
+        if isinstance(c, EMAWeightAveragingCallback)
+    )
+    weight_name = next(k for k in fit_callback.averaged if k.endswith("weight"))
+    saved_average = float(fit_callback.averaged[weight_name])
 
     second_pipeline = CuvisPipeline("ema_standalone_2")
     second_node, second_loss = _Mean(name="mean"), _Loss(name="loss")
@@ -890,7 +876,7 @@ def test_standalone_validate_and_test_use_the_saved_average(
     averaging_callback = EMAWeightAveragingCallback(
         training_config.callbacks.ema_weight_averaging
     )
-    averaging_callback.load_state_dict(fit_state)
+    averaging_callback.load_state_dict(fit_callback.state_dict())
     validate_trainer = SimpleNamespace(global_step=0, current_epoch=0)
     live_before = float(second_node.weight)
     from pytorch_lightning.trainer.states import TrainerFn
@@ -979,7 +965,7 @@ def test_a_fit_that_fails_in_validation_leaves_the_live_weights(tmp_path) -> Non
 @needs_weight_averaging_schema
 @pytest.mark.parametrize("early_stop", [False, True], ids=["last_epoch", "early_stop"])
 def test_last_epoch_and_early_stop_flush_before_post_fit_callback(
-    tmp_path, monkeypatch, early_stop: bool
+    tmp_path, early_stop: bool
 ) -> None:
     """The epoch-end update of the last epoch has no next epoch start, whether
     max_epochs or EarlyStopping ended the run; on_train_end applies it, so the module
@@ -1027,7 +1013,6 @@ def test_last_epoch_and_early_stop_flush_before_post_fit_callback(
             ),
         ),
     )
-    states = _state_at_fit_end(monkeypatch)
     trainer.fit()
     averaging_callback = next(
         c
@@ -1036,12 +1021,12 @@ def test_last_epoch_and_early_stop_flush_before_post_fit_callback(
     )
     assert trainer.trainer.current_epoch == 2
     assert trainer.trainer.should_stop is early_stop
-    (state,) = states
-    assert state["updates"] == 2
-    assert state["pending_epoch_update"] is False
-    weight_name = next(k for k in state["averaged"] if k.endswith("weight"))
-    assert torch.equal(node.weight.detach().cpu(), state["averaged"][weight_name])
-    assert averaging_callback.averaged == {}  # dropped once the fit ended
+    assert averaging_callback.updates == 2
+    assert averaging_callback._pending_epoch_update is False
+    weight_name = next(k for k in averaging_callback.averaged if k.endswith("weight"))
+    assert torch.equal(
+        node.weight.detach().cpu(), averaging_callback.averaged[weight_name].cpu()
+    )
 
 
 class _ValidationRecorder(pl.Callback):
@@ -1200,48 +1185,6 @@ def test_validate_from_a_checkpoint_scores_its_saved_average(tmp_path) -> None:
     assert averaging_callback._pending_epoch_update is True
 
 
-def test_teardown_after_fit_drops_the_average_so_a_later_pass_scores_the_module() -> (
-    None
-):
-    """After a fit the post-fit step may restore the best checkpoint and calibrate the
-    module; a later validate() or test() on the same trainer has to score that module,
-    not swap the last epoch's average back in. Dropping the average at the end of the
-    fit also frees its copy on the training device."""
-    from pytorch_lightning.trainer.states import TrainerFn
-
-    model = _model()
-    callback = EMAWeightAveragingCallback(_config(decay=0.5, decay_warmup_tau=0.0))
-    trainer = _start(callback, model)
-    _optimizer_step(callback, trainer, model)
-    _optimizer_step(callback, trainer, model)
-    callback.on_train_end(trainer, model)
-    with torch.no_grad():
-        for p in model.parameters():
-            p.fill_(3.0)  # what a post-fit restore leaves on the module
-    restored = _floats(model)
-
-    callback.teardown(trainer, model, stage="fit")
-    trainer.state = SimpleNamespace(fn=TrainerFn.TESTING)
-    callback.on_test_epoch_start(trainer, model)
-
-    assert callback.averaged == {} and callback.updates == 0
-    assert callback._live_backup is None
-    assert all(torch.equal(_floats(model)[k], restored[k]) for k in restored)
-
-
-def test_teardown_of_an_evaluation_run_keeps_the_average() -> None:
-    """Only the end of a fit drops the average: a standalone validate() that consumed
-    a checkpoint's average keeps it for the next pass on the same trainer."""
-    model = _model()
-    callback = EMAWeightAveragingCallback(_config(decay=0.5, decay_warmup_tau=0.0))
-    trainer = _start(callback, model)
-    _optimizer_step(callback, trainer, model)
-
-    callback.teardown(trainer, model, stage="validate")
-
-    assert callback.updates == 1 and callback.averaged
-
-
 def test_a_parameter_frozen_during_the_fit_keeps_its_average() -> None:
     """Freezing a parameter mid-fit (Node.freeze) must not break the next update or
     swap, and its average is still applied at the end of training."""
@@ -1374,3 +1317,96 @@ def test_validate_after_fit_scores_the_restored_pipeline(tmp_path) -> None:
 
     assert recorder.seen == [pytest.approx(after_fit)]
     assert float(node.weight.detach()) == pytest.approx(after_fit)
+
+
+def test_after_a_fit_a_later_pass_scores_the_module_and_the_state_stays() -> None:
+    """Once the fit ends the callback stops swapping: a later validate() or test()
+    on the same trainer scores the module as the post-fit step left it. The average
+    stays in the callback state (a checkpoint saved after the fit keeps it), off the
+    training device."""
+    from pytorch_lightning.trainer.states import TrainerFn
+
+    model = _model()
+    callback = EMAWeightAveragingCallback(_config(decay=0.5, decay_warmup_tau=0.0))
+    trainer = _start(callback, model)
+    _optimizer_step(callback, trainer, model)
+    _optimizer_step(callback, trainer, model)
+    callback.on_train_end(trainer, model)
+    averaged = {k: v.clone() for k, v in callback.averaged.items()}
+    with torch.no_grad():
+        for p in model.parameters():
+            p.fill_(3.0)  # what a post-fit restore leaves on the module
+    restored = _floats(model)
+
+    callback.teardown(trainer, model, stage="fit")
+    trainer.state = SimpleNamespace(fn=TrainerFn.TESTING)
+    callback.on_test_epoch_start(trainer, model)
+
+    assert callback._live_backup is None
+    assert all(torch.equal(_floats(model)[k], restored[k]) for k in restored)
+    state = callback.state_dict()
+    assert state["updates"] == 2
+    assert all(torch.equal(state["averaged"][k], averaged[k].cpu()) for k in averaged)
+    assert all(v.device.type == "cpu" for v in callback.averaged.values())
+
+
+def test_a_checkpoint_without_an_average_is_scored_on_its_own_weights() -> None:
+    """validate(ckpt A) applies A's average; a later validate(ckpt B) whose checkpoint
+    holds no average (an older or weights-only checkpoint, for which Lightning never
+    calls load_state_dict) scores B's own weights, not A's average."""
+    from pytorch_lightning.trainer.states import TrainerFn
+
+    model = _model()
+    fit_callback = EMAWeightAveragingCallback(_config(decay=0.5, decay_warmup_tau=0.0))
+    trainer = _start(fit_callback, model)
+    _optimizer_step(fit_callback, trainer, model)
+    _optimizer_step(fit_callback, trainer, model)
+    state_a = fit_callback.state_dict()
+
+    callback = EMAWeightAveragingCallback(_config(decay=0.5, decay_warmup_tau=0.0))
+    validating = SimpleNamespace(
+        global_step=0, current_epoch=0, state=SimpleNamespace(fn=TrainerFn.VALIDATING)
+    )
+    module_a = copy.deepcopy(model)
+    callback.load_state_dict(state_a)
+    callback.on_validation_start(validating, module_a)
+    callback.on_validation_epoch_start(validating, module_a)
+    assert torch.equal(module_a[0].weight.detach(), state_a["averaged"]["0.weight"])
+    callback.on_validation_epoch_end(validating, module_a)
+    callback.teardown(validating, module_a, stage="validate")
+
+    module_b = copy.deepcopy(model)
+    with torch.no_grad():
+        module_b[0].weight.fill_(99.0)
+    callback.on_validation_start(validating, module_b)
+    callback.on_validation_epoch_start(validating, module_b)
+
+    assert bool((module_b[0].weight.detach() == 99.0).all())
+    assert callback._live_backup is None
+
+
+def test_a_failed_fit_stops_swapping_the_average_in() -> None:
+    """Lightning never calls teardown after a failed fit; on_exception puts the live
+    weights back and stops the callback from swapping its average into a later pass
+    on the same trainer, and moves the average off the training device."""
+    from pytorch_lightning.trainer.states import TrainerFn
+
+    model = _model()
+    callback = EMAWeightAveragingCallback(_config(decay=0.5, decay_warmup_tau=0.0))
+    trainer = _start(callback, model)
+    _optimizer_step(callback, trainer, model)
+    callback.on_validation_epoch_start(trainer, model)
+    callback.on_exception(trainer, model, RuntimeError("validation batch failed"))
+    with torch.no_grad():
+        for p in model.parameters():
+            p.fill_(42.0)
+    current = _floats(model)
+
+    trainer.state = SimpleNamespace(fn=TrainerFn.VALIDATING)
+    callback.on_validation_start(trainer, model)
+    callback.on_validation_epoch_start(trainer, model)
+
+    assert callback._live_backup is None
+    assert all(torch.equal(_floats(model)[k], current[k]) for k in current)
+    assert callback.updates == 1
+    assert all(v.device.type == "cpu" for v in callback.averaged.values())

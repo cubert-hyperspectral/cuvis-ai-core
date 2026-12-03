@@ -16,10 +16,11 @@ the best-checkpoint choice are the average's; at the end of training the average
 the live weights, and ``GradientTrainer.load_best_checkpoint`` applies the average saved
 with the best checkpoint. With ``evaluate_with: live`` everything runs on the live weights
 and the average is only kept in the checkpoints
-(``EMAWeightAveragingCallback.state_dict``). The in-memory average ends with the fit
-(``teardown``): a later ``validate()`` or ``test()`` on the same trainer scores the module
-as the post-fit step left it, and a ``ckpt_path`` brings that checkpoint's own average
-back. The averaged set is the trainable tensors when the fit starts; a parameter frozen
+(``EMAWeightAveragingCallback.state_dict``). An evaluation pass swaps the average in
+only during a fit and during a ``validate()`` or ``test()`` that loaded it from its
+checkpoint; once that run ends (``teardown``) or fails (``on_exception``), a later pass on
+the same trainer scores the module as it is, and the average moves off the training
+device but stays in the callback state. The averaged set is the trainable tensors when the fit starts; a parameter frozen
 later keeps its average, one made trainable later keeps its live value.
 
 The epoch-end update is deferred: ``on_train_epoch_end`` only marks it pending for the
@@ -132,6 +133,9 @@ class EMAWeightAveragingCallback(Callback):
         self._pending_epoch_update = False
         self._live_backup: dict[str, torch.Tensor] | None = None
         self._resumed_state: dict[str, Any] | None = None
+        # True while a run uses the average: a fit, or an evaluation that loaded it
+        # from its checkpoint. Only then does an evaluation pass swap it in.
+        self._active = False
 
     @property
     def state_key(self) -> str:
@@ -178,6 +182,7 @@ class EMAWeightAveragingCallback(Callback):
         self._last_step = int(resumed["last_step"])
         self._pending_epoch_update = bool(resumed.get("pending_epoch_update", False))
         self._resumed_state = None
+        self._active = True
 
     def on_fit_start(self, trainer: Trainer, pl_module: LightningModule) -> None:
         """Start the average from the live weights, or from a resumed checkpoint."""
@@ -189,6 +194,7 @@ class EMAWeightAveragingCallback(Callback):
         self.updates = 0
         self._last_step = int(trainer.global_step)
         self._pending_epoch_update = False
+        self._active = True
 
     def on_validation_start(self, trainer: Trainer, pl_module: LightningModule) -> None:
         """Apply a resumed average for a standalone ``validate()`` (outside ``fit()``).
@@ -297,32 +303,39 @@ class EMAWeightAveragingCallback(Callback):
     def on_exception(
         self, trainer: Trainer, pl_module: LightningModule, exception: BaseException
     ) -> None:
-        """Put the live weights back when a run fails during validation or test.
+        """Put the live weights back when a run fails, and end the run's use of the average.
 
         Lightning skips ``on_validation_epoch_end`` and ``on_test_epoch_end`` when a
         batch raises, so the average would otherwise stay on the module, and a gRPC
-        session keeps that module for its next calls.
+        session keeps that module for its next calls. Lightning calls no ``teardown``
+        after a failure, so this hook also does what ``teardown`` does.
         """
         self._swap_out(pl_module)
+        self._release()
 
     def teardown(
         self, trainer: Trainer, pl_module: LightningModule, stage: str
     ) -> None:
-        """Drop the in-memory average once a fit is over.
+        """End the run's use of the average once a fit, validation or test is over.
 
-        ``on_train_end`` has applied it by then (``evaluate_with: averaged``), and the
-        post-fit step may have restored and calibrated the best checkpoint, so a later
-        ``validate()`` or ``test()`` on the same trainer scores that module instead of
-        swapping the last epoch's average back in. It also frees the average's copy on
-        the training device, which Lightning does not move off it with the module. A
-        checkpoint passed as ``ckpt_path`` brings its own average back.
+        A later ``validate()`` or ``test()`` on the same trainer then scores the module
+        as it is (after a fit: as the post-fit step left it, restored and calibrated)
+        instead of swapping this run's average back in; a ``ckpt_path`` with its own
+        average loads that one. The average stays in the callback state, so a
+        checkpoint saved after the fit keeps it.
         """
-        if stage != TrainerFn.FITTING:
-            return
         self._swap_out(pl_module)
-        self.averaged = {}
-        self.updates = 0
-        self._pending_epoch_update = False
+        self._release()
+
+    def _release(self) -> None:
+        """Stop swapping the average in and move it off the training device.
+
+        Lightning moves the module, not this callback's tensors, to the CPU at the end
+        of a run; the average would otherwise hold its copy on the device for as long
+        as the trainer lives (a gRPC session keeps it).
+        """
+        self._active = False
+        self.averaged = {name: value.cpu() for name, value in self.averaged.items()}
 
     # -- averaging ------------------------------------------------------------------
     @torch.no_grad()
@@ -347,7 +360,8 @@ class EMAWeightAveragingCallback(Callback):
     def _swap_in(self, pl_module: torch.nn.Module) -> None:
         """Put the average on the module for an evaluation pass, keeping the live weights."""
         if (
-            self.evaluate_with != "averaged"
+            not self._active
+            or self.evaluate_with != "averaged"
             or self.updates == 0
             or self._live_backup is not None
         ):
