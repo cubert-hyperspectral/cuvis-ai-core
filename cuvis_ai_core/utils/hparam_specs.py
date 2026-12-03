@@ -60,8 +60,7 @@ def doc_summary_for(cls: type) -> str:
     doc = inspect.getdoc(cls)
     if not doc:
         return ""
-    first_para = doc.split("\n\n", 1)[0]
-    return " ".join(first_para.split())
+    return _collapse(doc)
 
 
 # ---------------------------------------------------------------------------
@@ -563,6 +562,28 @@ def _resolve_list_item(item_annotation: Any) -> _TypeResolution | None:
     return inner
 
 
+def _resolve_list_shaped(
+    item_annotation: Any, *, list_note: str = ""
+) -> _TypeResolution:
+    """Resolve one list-shaped annotation's item type to its list-wrapped ``_TypeResolution``.
+
+    Shared by the plain-list, variadic-tuple and fixed-arity-tuple branches of
+    ``_resolve_type``: each reduces to "resolve the item, and on ``None``
+    resolve it again to tell an unsupported item from one json already
+    carries."
+    """
+    inner = _resolve_list_item(item_annotation)
+    if inner is None:
+        return _TypeResolution(
+            kind="unsupported"
+            if _resolve_type(item_annotation).kind == "unsupported"
+            else "json"
+        )
+    return _TypeResolution(
+        kind=inner.kind, choices=inner.choices, is_list=True, list_note=list_note
+    )
+
+
 def _allows_none(annotation: Any) -> bool:
     """Whether ``annotation`` is a union with ``None`` or a ``Literal`` that holds it."""
     unwrapped = _unwrap_annotated(annotation)
@@ -627,39 +648,15 @@ def _resolve_type(annotation: Any) -> _TypeResolution:  # noqa: PLR0911
     ):
         args = get_args(annotation)
         item_annotation = args[0] if args else Any
-        inner = _resolve_list_item(item_annotation)
-        if inner is None:
-            return _TypeResolution(
-                kind="unsupported"
-                if _resolve_type(item_annotation).kind == "unsupported"
-                else "json"
-            )
-        return _TypeResolution(kind=inner.kind, choices=inner.choices, is_list=True)
+        return _resolve_list_shaped(item_annotation)
 
     if annotation is tuple or origin is tuple:
         args = get_args(annotation)
         if len(args) == 2 and args[1] is Ellipsis:
-            inner = _resolve_list_item(args[0])
-            if inner is None:
-                return _TypeResolution(
-                    kind="unsupported"
-                    if _resolve_type(args[0]).kind == "unsupported"
-                    else "json"
-                )
-            return _TypeResolution(kind=inner.kind, choices=inner.choices, is_list=True)
+            return _resolve_list_shaped(args[0])
         if args and all(a == args[0] for a in args):
-            inner = _resolve_list_item(args[0])
-            if inner is None:
-                return _TypeResolution(
-                    kind="unsupported"
-                    if _resolve_type(args[0]).kind == "unsupported"
-                    else "json"
-                )
-            return _TypeResolution(
-                kind=inner.kind,
-                choices=inner.choices,
-                is_list=True,
-                list_note=f"Exactly {len(args)} values.",
+            return _resolve_list_shaped(
+                args[0], list_note=f"Exactly {len(args)} values."
             )
         return _TypeResolution(kind="json")  # a bare or heterogeneous tuple
 
