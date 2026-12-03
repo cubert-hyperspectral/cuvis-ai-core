@@ -133,9 +133,8 @@ def _extract_node_metadata(
     try:
         category = node_class.get_category()
     except Exception as e:
-        logger.warning(
-            f"Failed to read category for node '{class_name}': {e}",
-            exc_info=True,
+        logger.opt(exception=True).warning(
+            f"Failed to read category for node '{class_name}': {e}"
         )
         category = NodeCategory.UNSPECIFIED
 
@@ -143,9 +142,8 @@ def _extract_node_metadata(
         tags = node_class.get_tags()
         tag_ints = sorted(node_tag_to_proto(tag) for tag in tags)
     except Exception as e:
-        logger.warning(
-            f"Failed to read tags for node '{class_name}': {e}",
-            exc_info=True,
+        logger.opt(exception=True).warning(
+            f"Failed to read tags for node '{class_name}': {e}"
         )
         tag_ints = []
 
@@ -162,9 +160,8 @@ def _extract_node_metadata(
             package_root=_resolve_package_root(node_class),
         )
     except Exception as e:
-        logger.warning(
-            f"Failed to resolve icon for node '{class_name}': {e}",
-            exc_info=True,
+        logger.opt(exception=True).warning(
+            f"Failed to resolve icon for node '{class_name}': {e}"
         )
         icon_svg = b""
 
@@ -523,9 +520,8 @@ class PluginService:
             try:
                 node_class = NodeRegistry.get_builtin_class(class_name)
             except Exception as e:
-                logger.warning(
-                    f"Failed to resolve builtin node class '{class_name}': {e}",
-                    exc_info=True,
+                logger.opt(exception=True).warning(
+                    f"Failed to resolve builtin node class '{class_name}': {e}"
                 )
                 node_class = None
 
@@ -533,9 +529,8 @@ class PluginService:
                 try:
                     input_specs, output_specs = self._extract_port_specs(node_class)
                 except Exception as e:
-                    logger.warning(
-                        f"Failed to extract port specs for builtin node '{class_name}': {e}",
-                        exc_info=True,
+                    logger.opt(exception=True).warning(
+                        f"Failed to extract port specs for builtin node '{class_name}': {e}"
                     )
                     input_specs = {}
                     output_specs = {}
@@ -553,10 +548,9 @@ class PluginService:
                     hparams = _derive_builtin_hparams(node_class)
                     hparams_declared = True
                 except Exception as e:
-                    logger.warning(
+                    logger.opt(exception=True).warning(
                         f"Failed to derive hparam specs for builtin node "
-                        f"'{class_name}': {e}",
-                        exc_info=True,
+                        f"'{class_name}': {e}"
                     )
                     hparams = ()
                     hparams_declared = False

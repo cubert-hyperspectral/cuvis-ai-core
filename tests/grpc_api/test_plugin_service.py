@@ -897,6 +897,43 @@ class TestPluginServiceMetadata:
         assert node.hparams_declared is False
         assert list(node.hparams) == []
 
+    def test_list_available_nodes_survives_an_error_text_with_braces(self, monkeypatch):
+        """The log line for a failed derivation must not be formatted a second time.
+
+        An error text is arbitrary: with braces in it, a logger that formats its
+        message raises inside the handler's own ``except`` block, and the whole
+        catalog answer is lost instead of one node's parameters.
+        """
+        from cuvis_ai_core.grpc import plugin_service as plugin_service_mod
+        from cuvis_ai_core.node import Node
+
+        session_id = self.session_manager.create_session()
+
+        @NodeRegistry.register
+        class BracesInErrorNode(Node):
+            INPUT_SPECS = {}
+            OUTPUT_SPECS = {}
+
+            def forward(self, **inputs):
+                return {}
+
+            def load(self, params, serial_dir):
+                pass
+
+        monkeypatch.setattr(
+            plugin_service_mod,
+            "derive_hparam_specs",
+            Mock(side_effect=ValueError("unsupported default {'a': 1}")),
+        )
+
+        request = cuvis_ai_pb2.ListAvailableNodesRequest(session_id=session_id)
+        response = self.plugin_service.list_available_nodes(request, self.mock_context)
+
+        self.mock_context.set_code.assert_not_called()
+        node = next(n for n in response.nodes if n.class_name == "BracesInErrorNode")
+        assert node.hparams_declared is False
+        assert list(node.hparams) == []
+
     def test_list_available_nodes_default_metadata_for_unannotated_class(self):
         """Unannotated nodes still surface — UNSPECIFIED category, empty tags, fallback icon."""
         session_id = self.session_manager.create_session()
