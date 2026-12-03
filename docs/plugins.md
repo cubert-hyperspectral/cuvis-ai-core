@@ -154,7 +154,8 @@ nor reports:
 - A `__new__` or a metaclass that takes or changes the arguments. The derivation reads `__init__`
   only.
 
-`HPARAM_EXCLUDE` also silences a report for a parameter that is not meant to be set. A
+`HPARAM_EXCLUDE` also silences a report for a parameter that is not meant to be set. With that the
+class vouches that its constructor supplies the parameter itself; the derivation cannot check it. A
 constructor that is no plain method (a static or class method, or something without a signature
 such as a `functools.partialmethod`) cannot be read at all: the derivation fails for that class.
 
