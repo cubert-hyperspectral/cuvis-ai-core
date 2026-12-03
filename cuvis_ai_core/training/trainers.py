@@ -8,6 +8,7 @@ from typing import Any
 import pytorch_lightning as pl
 import torch
 from loguru import logger
+from pytorch_lightning.callbacks import ModelCheckpoint
 from torch.optim import Optimizer
 
 from cuvis_ai_core.node.node import Node
@@ -189,7 +190,7 @@ class GradientTrainer(pl.LightningModule):
             )
         logger.info("=" * 60)
 
-        self.trainer = self._build_trainer()
+        self.trainer = self._build_trainer(for_fit=True)
         self.trainer.fit(model=self, datamodule=self.datamodule)
 
     def load_best_checkpoint(self) -> CheckpointRestored:
@@ -300,11 +301,11 @@ class GradientTrainer(pl.LightningModule):
             f"Weight average of {path} applied ({state.get('updates')} updates)"
         )
 
-    def _build_trainer(self) -> pl.Trainer:
+    def _build_trainer(self, *, for_fit: bool = False) -> pl.Trainer:
         """Construct a ``pl.Trainer`` from the stored training configuration.
 
-        Used by ``fit()`` and lazily by ``validate()``/``test()`` when no
-        trainer exists in this process yet (evaluating a restored pipeline).
+        Used by ``fit()`` (``for_fit=True``) and lazily by ``validate()``/``test()``
+        when no trainer exists in this process yet (evaluating a restored pipeline).
         """
         config_callbacks = self.training_config.callbacks
 
@@ -364,6 +365,26 @@ class GradientTrainer(pl.LightningModule):
                 if isinstance(callback, PostFitCallback)
             )
             callbacks = rest[:insert_at] + averaging_callbacks + rest[insert_at:]
+        # A weights-only checkpoint drops the callbacks' state, the average included, so
+        # a run that picks its best checkpoint by the average's metrics could not put
+        # that average back after the fit: the post-fit steps would calibrate, evaluate
+        # and save live weights that were never validated.
+        if (
+            for_fit
+            and any(
+                callback.evaluate_with == "averaged" for callback in averaging_callbacks
+            )
+            and any(
+                isinstance(callback, ModelCheckpoint) and callback.save_weights_only
+                for callback in callbacks
+            )
+        ):
+            raise ValueError(
+                "callbacks.ema_weight_averaging with evaluate_with: averaged needs "
+                "checkpoints that keep the weight average, but a ModelCheckpoint has "
+                "save_weights_only=True, which drops it. Set save_weights_only to false, "
+                "or evaluate_with to live."
+            )
         trainer_kwargs["callbacks"] = callbacks
 
         # Automatic checkpointing: enable whenever a checkpoint callback is

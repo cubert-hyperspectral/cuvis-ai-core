@@ -305,8 +305,6 @@ def test_load_best_checkpoint_warns_when_averaging_state_is_missing_from_the_fil
     from an evaluate_with: averaged run can lack the weight-averaging state
     load_best_checkpoint needs; the live weights are used, and that has to be said,
     not left silent."""
-    from types import SimpleNamespace
-
     from loguru import logger
 
     from cuvis_ai_schemas.training.callbacks import (
@@ -616,3 +614,91 @@ def test_evaluation_loads_a_lightning_checkpoint_with_weights_only(method):
         mock_trainer_cls.return_value = inst
         getattr(trainer, method)(ckpt_path="epoch01.ckpt")
     assert getattr(inst, method).call_args.kwargs["weights_only"] is True
+
+
+@needs_weight_averaging_schema
+@pytest.mark.parametrize("source", ["config", "caller"])
+def test_build_trainer_refuses_weights_only_checkpoints_with_averaged_evaluation(
+    tmp_path, source: str
+):
+    """save_weights_only=True drops the callback state, so with evaluate_with:
+    averaged the best checkpoint would restore weights that were never validated.
+    The fit refuses before it starts, for a configured and a caller's ModelCheckpoint."""
+    from pytorch_lightning.callbacks import ModelCheckpoint
+
+    from cuvis_ai_schemas.training.callbacks import EMAWeightAveragingConfig
+
+    checkpoint = ModelCheckpointConfig(
+        dirpath=str(tmp_path), monitor="val_loss", save_weights_only=True
+    )
+    trainer = GradientTrainer(
+        pipeline=_pipeline(),
+        datamodule=_MockDataModule(),
+        loss_nodes=[],
+        training_config=TrainingConfig(
+            max_epochs=1,
+            callbacks=CallbacksConfig(
+                ema_weight_averaging=EMAWeightAveragingConfig(),
+                checkpoint=checkpoint if source == "config" else None,
+            ),
+        ),
+        callbacks=(
+            [ModelCheckpoint(dirpath=str(tmp_path), save_weights_only=True)]
+            if source == "caller"
+            else None
+        ),
+    )
+    with patch("cuvis_ai_core.training.trainers.pl.Trainer") as mock_trainer_cls:
+        with pytest.raises(ValueError, match="save_weights_only"):
+            trainer.fit()
+    mock_trainer_cls.assert_not_called()
+
+
+@needs_weight_averaging_schema
+def test_build_trainer_allows_weights_only_checkpoints_with_live_evaluation(tmp_path):
+    """With evaluate_with: live the checkpoints were chosen by the live weights, which
+    a weights-only checkpoint keeps, so nothing is refused."""
+    from cuvis_ai_schemas.training.callbacks import EMAWeightAveragingConfig
+
+    trainer = _trainer(
+        TrainingConfig(
+            max_epochs=1,
+            callbacks=CallbacksConfig(
+                ema_weight_averaging=EMAWeightAveragingConfig(evaluate_with="live"),
+                checkpoint=ModelCheckpointConfig(
+                    dirpath=str(tmp_path), monitor="val_loss", save_weights_only=True
+                ),
+            ),
+        )
+    )
+    with patch("cuvis_ai_core.training.trainers.pl.Trainer") as mock_trainer_cls:
+        mock_trainer_cls.return_value = MagicMock()
+        trainer.fit()
+    mock_trainer_cls.assert_called_once()
+
+
+@needs_weight_averaging_schema
+@pytest.mark.parametrize("method", ["validate", "test"])
+def test_evaluation_without_a_fit_does_not_refuse_weights_only_checkpoints(
+    tmp_path, method: str
+):
+    """The refusal guards a fit; a standalone validate() or test() (restore-trainrun's
+    validate and test modes) trains and saves nothing, so the same trainrun config
+    evaluates."""
+    from cuvis_ai_schemas.training.callbacks import EMAWeightAveragingConfig
+
+    trainer = _trainer(
+        TrainingConfig(
+            max_epochs=1,
+            callbacks=CallbacksConfig(
+                ema_weight_averaging=EMAWeightAveragingConfig(),
+                checkpoint=ModelCheckpointConfig(
+                    dirpath=str(tmp_path), monitor="val_loss", save_weights_only=True
+                ),
+            ),
+        )
+    )
+    with patch("cuvis_ai_core.training.trainers.pl.Trainer") as mock_trainer_cls:
+        mock_trainer_cls.return_value = MagicMock()
+        getattr(trainer, method)()
+    mock_trainer_cls.assert_called_once()
