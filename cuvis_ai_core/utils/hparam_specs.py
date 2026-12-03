@@ -241,31 +241,29 @@ def _declared_parameters(init: Any) -> list[inspect.Parameter]:
 
 
 def _walk_classes(node_class: type, stop_at: type) -> list[tuple[type, Any]]:
-    """``(class, its own __init__)`` pairs the hparam walk visits, leaf first.
+    """``(class, its own __init__ or None)`` pairs the hparam walk visits, leaf first.
 
-    ``node_class`` always takes part, whether or not it defines its own
-    ``__init__`` (a ``**kwargs``-only subclass still anchors the walk). Each
-    following class in the MRO takes part only while it defines its own
-    ``__init__`` and the previous class in the walk accepted ``**kwargs``;
-    the walk stops before ``stop_at`` and before a class owned by ``torch``
-    or ``builtins``.
+    ``node_class`` always takes part. Each following class of the MRO takes
+    part too, with ``None`` when it defines no ``__init__`` of its own (it can
+    still carry ``HPARAM_EXCLUDE`` and ``HPARAM_SPECS``), until the walk ends:
+    before ``stop_at``, before a class owned by ``torch`` or ``builtins``, and
+    after the first class whose own ``__init__`` accepts no ``**kwargs``, since
+    nothing a caller passes can travel past it.
     """
-    mro = [k for k in node_class.mro() if k is not object]
-    first_init = _own_init(node_class) or getattr(node_class, "__init__")
-    walked: list[tuple[type, Any]] = [(node_class, _own_init(node_class))]
-    accepts_more = _accepts_var_keyword(first_init)
-
-    for klass in mro[1:]:
-        if klass is stop_at or not accepts_more:
-            break
-        module = klass.__module__ or ""
-        if module == "builtins" or module.split(".")[0] == "torch":
-            break
+    walked: list[tuple[type, Any]] = []
+    for klass in node_class.mro():
+        if walked:
+            module = klass.__module__ or ""
+            if (
+                klass is stop_at
+                or module == "builtins"
+                or module.split(".")[0] == "torch"
+            ):
+                break
         own = _own_init(klass)
-        if own is None:
-            continue
         walked.append((klass, own))
-        accepts_more = _accepts_var_keyword(own)
+        if own is not None and not _accepts_var_keyword(own):
+            break
     return walked
 
 
@@ -530,7 +528,7 @@ def _resolve_type(annotation: Any) -> _TypeResolution:  # noqa: PLR0911
             )
         return _TypeResolution(kind=inner.kind, choices=inner.choices, is_list=True)
 
-    if origin is tuple:
+    if annotation is tuple or origin is tuple:
         args = get_args(annotation)
         if len(args) == 2 and args[1] is Ellipsis:
             inner = _resolve_list_item(args[0])
@@ -555,7 +553,7 @@ def _resolve_type(annotation: Any) -> _TypeResolution:  # noqa: PLR0911
                 is_list=True,
                 list_note=f"Exactly {len(args)} values.",
             )
-        return _TypeResolution(kind="json")  # a heterogeneous fixed tuple
+        return _TypeResolution(kind="json")  # a bare or heterogeneous tuple
 
     if annotation is dict or origin is dict:
         return _TypeResolution(kind="json")
@@ -597,7 +595,10 @@ def _convert_default(value: Any) -> Any:
     if isinstance(value, (tuple, list)):
         return [_convert_default(v) for v in value]
     if isinstance(value, dict):
-        return {str(k): _convert_default(v) for k, v in value.items()}
+        # Keys stay as they are. JSON has string keys only and the schema
+        # refuses any other, so such a default ends up not described instead
+        # of being published under keys the constructor never saw.
+        return {key: _convert_default(v) for key, v in value.items()}
     return value
 
 
@@ -696,6 +697,8 @@ def _describe_parameter(
     param: inspect.Parameter, annotation: Any, *, description: str
 ) -> HparamSpec | None:
     """Build the spec for one parameter, or ``None`` when nothing can describe it."""
+    if param.kind is inspect.Parameter.POSITIONAL_ONLY:
+        return None  # a node is built from keywords: it cannot be set by name
     required = param.default is inspect.Parameter.empty
     default = None if required else param.default
     nullable = (not required) and default is None
@@ -743,20 +746,28 @@ def _describe_parameter(
     )
 
 
-def _resolved_annotation(init: Any, param: inspect.Parameter) -> Any:
-    """``param``'s annotation, resolved via ``get_type_hints`` when the whole signature resolves.
+def _resolved_annotations(init: Any) -> dict[str, Any]:
+    """The annotations of ``init`` by parameter name, each resolved where it can be.
 
-    Falls back to the raw annotation (a string under postponed evaluation,
-    or an unresolved forward reference) when ``get_type_hints`` cannot
-    resolve the function; the caller treats a string/unresolved annotation
-    as missing, which is the documented fallback for an annotation such as a
-    name imported only under ``TYPE_CHECKING``.
+    ``get_type_hints`` fails as a whole on one name it cannot resolve, such as
+    one imported only under ``TYPE_CHECKING``. Each annotation is then
+    resolved by itself, and one that still cannot be is recorded as missing
+    (``inspect.Parameter.empty``), so it costs only its own parameter the type.
     """
     try:
-        hints = get_type_hints(init)
+        return get_type_hints(init)
     except Exception:
-        hints = {}
-    return hints.get(param.name, param.annotation)
+        pass
+    function = inspect.unwrap(init)
+    globalns = getattr(function, "__globals__", {})
+    resolved: dict[str, Any] = {}
+    for name, raw in getattr(function, "__annotations__", {}).items():
+        holder = types.SimpleNamespace(__annotations__={name: raw})
+        try:
+            resolved.update(get_type_hints(holder, globalns=globalns))
+        except Exception:
+            resolved[name] = inspect.Parameter.empty
+    return resolved
 
 
 # ---------------------------------------------------------------------------
@@ -769,11 +780,13 @@ def derive_hparam_specs(node_class: type) -> DerivedHparams:
     ``__init__`` while the one before it accepts ``**kwargs``, stopping
     before ``cuvis_ai_core.node.node.Node`` and before a base owned by
     ``torch`` or ``builtins``. A name a class fixes explicitly in its own
-    ``super().__init__(...)`` call is not inherited from the base that
-    declares it; neither is a name listed, on any class of the chain, in
+    ``super().__init__(...)`` call is not inherited from any base behind
+    that call; neither is a name listed, on any class of the chain, in
     ``HPARAM_EXCLUDE``. ``HPARAM_SPECS`` refines the derived spec of a name
     the chain already offers; ``choices`` there promotes a ``str``/``int``/
     ``float`` parameter to ``enum``. The subclass wins on a repeated name.
+    A positional-only parameter is reported as not described: a node is
+    built from keywords.
 
     Returns the specs in signature order (the leaf class's own parameters
     first) and the names of parameters no :class:`HparamSpec` could be built
@@ -783,74 +796,55 @@ def derive_hparam_specs(node_class: type) -> DerivedHparams:
 
     walked = _walk_classes(node_class, stop_at=Node)
     classes = [klass for klass, _ in walked]
+    inits = [(klass, init) for klass, init in walked if init is not None]
     excluded = _united_exclude(classes)
 
-    # Declared (pre-exclusion) parameter names, for HPARAM_SPECS ownership:
-    # a name a class declares is a legitimate HPARAM_SPECS target even when a
-    # subclass later excludes it (that entry is then dropped silently, not an
-    # error) or a caller fixes it explicitly (same: dropped, not an error).
-    declared_names: set[str] = {
-        p.name for _, init in walked if init for p in _declared_parameters(init)
-    }
+    # Every parameter a constructor of the chain declares, before anything is
+    # taken away: the positions a positional super().__init__ argument lands
+    # on, and the names an HPARAM_SPECS entry may target (an entry for a name
+    # that is excluded or fixed further up is dropped silently, not an error).
+    declared = {klass: _declared_parameters(init) for klass, init in inits}
+    declared_names = {p.name for params in declared.values() for p in params}
 
-    # Per-class declared parameters, each minus names fixed explicitly by the
-    # class ABOVE it in the walk (its caller's super().__init__ call) and
-    # minus HPARAM_EXCLUDE (applied last, since it is the catch-all).
-    own_params: dict[type, list[inspect.Parameter]] = {
-        klass: (_declared_parameters(init) if init else []) for klass, init in walked
-    }
-    for index in range(len(walked) - 1):
-        klass, init = walked[index]
-        next_klass, _ = walked[index + 1]
-        if init is None:
-            continue
-        next_names = [p.name for p in own_params[next_klass]]
-        fixed = _explicit_super_kwargs(init, next_names)
-        if fixed:
-            own_params[next_klass] = [
-                p for p in own_params[next_klass] if p.name not in fixed
+    # A name a class fixes in its super().__init__ call cannot be passed by a
+    # caller any more: a second value for it would reach the same constructor.
+    # That holds for every class behind the call, not only for the next one.
+    own_params = {klass: list(params) for klass, params in declared.items()}
+    for index, (_, init) in enumerate(inits[:-1]):
+        next_klass = inits[index + 1][0]
+        fixed = _explicit_super_kwargs(init, [p.name for p in declared[next_klass]])
+        for later_klass, _ in inits[index + 1 :]:
+            own_params[later_klass] = [
+                p for p in own_params[later_klass] if p.name not in fixed
             ]
-    for klass in classes:
-        own_params[klass] = [p for p in own_params[klass] if p.name not in excluded]
 
-    # Signature order: leaf first, subclass wins on a repeated name.
-    seen: set[str] = set()
-    ordered_names: list[str] = []
-    owner_of: dict[str, type] = {}
-    for klass in classes:
+    # Signature order, leaf first. On a repeated name the subclass's own
+    # declaration is the one a caller reaches, so it is the one described.
+    offered: dict[str, tuple[type, Any, inspect.Parameter]] = {}
+    for klass, init in inits:
         for param in own_params[klass]:
-            if param.name in seen:
-                continue
-            seen.add(param.name)
-            ordered_names.append(param.name)
-            owner_of[param.name] = klass
+            if param.name not in excluded:
+                offered.setdefault(param.name, (klass, init, param))
 
     _validate_hparam_specs_ownership(classes, declared_names)
     merged_specs = _merged_hparam_specs(classes)
 
-    params_by_name: dict[str, inspect.Parameter] = {
-        p.name: p for klass in classes for p in own_params[klass]
-    }
-    init_by_class = dict(walked)
-    class_docs_cache: dict[type, dict[str, str]] = {}
-    init_docs_cache: dict[type, dict[str, str]] = {}
+    class_docs: dict[type, dict[str, str]] = {}
+    init_docs: dict[type, dict[str, str]] = {}
+    hints: dict[type, dict[str, Any]] = {}
 
     specs: dict[str, HparamSpec] = {}
     not_described: list[str] = []
 
-    for name in ordered_names:
-        klass = owner_of[name]
-        param = params_by_name[name]
-        init = init_by_class[klass]
+    for name, (klass, init, param) in offered.items():
+        if klass not in hints:
+            class_docs[klass] = _docstring_descriptions(klass)
+            init_docs[klass] = _init_docstring_descriptions(init)
+            hints[klass] = _resolved_annotations(init)
+        description = class_docs[klass].get(name, "")
+        description = init_docs[klass].get(name, description)
 
-        if klass not in class_docs_cache:
-            class_docs_cache[klass] = _docstring_descriptions(klass)
-        if klass not in init_docs_cache:
-            init_docs_cache[klass] = _init_docstring_descriptions(init) if init else {}
-        description = class_docs_cache[klass].get(name, "")
-        description = init_docs_cache[klass].get(name, description)
-
-        annotation = _resolved_annotation(init, param) if init else param.annotation
+        annotation = hints[klass].get(name, param.annotation)
         spec = _describe_parameter(param, annotation, description=description)
 
         override = merged_specs.get(name)
@@ -862,8 +856,7 @@ def derive_hparam_specs(node_class: type) -> DerivedHparams:
         else:
             specs[name] = spec
 
-    ordered_specs = {name: specs[name] for name in ordered_names if name in specs}
-    return DerivedHparams(specs=ordered_specs, not_described=tuple(not_described))
+    return DerivedHparams(specs=specs, not_described=tuple(not_described))
 
 
 def _apply_override(

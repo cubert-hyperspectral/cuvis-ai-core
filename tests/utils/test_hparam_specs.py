@@ -1065,6 +1065,219 @@ def test_hparam_specs_override_choice_mismatch_is_not_described():
 
 
 # ---------------------------------------------------------------------------
+# Constructor chains: a spec must name only what a caller can pass
+# ---------------------------------------------------------------------------
+class DeepBase(_StopBase):
+    """The far end of a three-class chain.
+
+    Args:
+        deep_a: Fixed by a class two steps up.
+        deep_b: Still offered.
+    """
+
+    def __init__(self, deep_a: int = 1, deep_b: int = 2, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+class DeepMid(DeepBase):
+    """Passes everything on."""
+
+    def __init__(self, mid_only: int = 9, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+class DeepLeafKeyword(DeepMid):
+    """Fixes a parameter of the class two steps down, by keyword."""
+
+    def __init__(self, leaf_only: int = 0, **kwargs: Any) -> None:
+        super().__init__(deep_a=100, **kwargs)
+
+
+class SharedNameBase(_StopBase):
+    """Declares a name the class above it declares too."""
+
+    def __init__(self, shared: int = 1, deep_b: int = 2, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+class SharedNameMid(SharedNameBase):
+    """Takes ``shared`` for itself and does not pass it on."""
+
+    def __init__(self, shared: int = 5, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+class SharedNameLeafPositional(SharedNameMid):
+    """Fixes ``shared`` of the next class by position."""
+
+    def __init__(self, leaf_only: int = 0, **kwargs: Any) -> None:
+        super().__init__(7, **kwargs)
+
+
+def _spec_defaults(derived: DerivedHparams) -> dict[str, Any]:
+    """What a client writes for a node it adds: every default its specs name."""
+    return {name: spec.default for name, spec in derived.specs.items()}
+
+
+def test_keyword_fixed_two_classes_up_is_not_offered():
+    derived = derive_hparam_specs(DeepLeafKeyword)
+    assert list(derived.specs) == ["leaf_only", "mid_only", "deep_b"]
+    # A second value for deep_a would reach DeepBase next to the fixed one.
+    DeepLeafKeyword(**_spec_defaults(derived))
+
+
+def test_positionally_fixed_name_is_not_offered_from_a_later_base():
+    derived = derive_hparam_specs(SharedNameLeafPositional)
+    assert list(derived.specs) == ["leaf_only", "deep_b"]
+    SharedNameLeafPositional(**_spec_defaults(derived))
+
+
+class RepeatBase(_StopBase):
+    """Declares ``value`` with its own default.
+
+    Args:
+        value: The base's text.
+        other: Only the base declares it.
+    """
+
+    def __init__(self, value: int = -1, other: int = 0, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+class RepeatChild(RepeatBase):
+    """Declares ``value`` again, with another type and default.
+
+    Args:
+        value: The subclass's text.
+    """
+
+    def __init__(self, value: float = 2.5, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+def test_subclass_declaration_wins_on_a_repeated_name():
+    derived = derive_hparam_specs(RepeatChild)
+    assert derived.specs == {
+        "value": HparamSpec(
+            type="float", default=2.5, description="The subclass's text."
+        ),
+        "other": HparamSpec(
+            type="int", default=0, description="Only the base declares it."
+        ),
+    }
+
+
+class InheritsNoKwargsConstructor(NoKwargsBase):
+    """Has no ``__init__`` of its own; the inherited one takes no ``**kwargs``."""
+
+
+def test_inherited_constructor_without_kwargs_is_described():
+    derived = derive_hparam_specs(InheritsNoKwargsConstructor)
+    assert derived.not_described == ()
+    assert derived.specs == {"fixed_thing": HparamSpec(type="int", default=1)}
+
+
+class ExcludeWithoutInit(WalkBase):
+    """Carries both class attributes and no ``__init__`` of its own."""
+
+    HPARAM_EXCLUDE = ("base_a",)
+    HPARAM_SPECS = {"base_b": {"min": 0}}
+
+
+class BelowExcludeWithoutInit(ExcludeWithoutInit):
+    """A subclass of a class that only carries the two class attributes."""
+
+    def __init__(self, own: int = 0, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+def test_exclude_and_specs_on_a_class_without_its_own_init_apply():
+    derived = derive_hparam_specs(BelowExcludeWithoutInit)
+    assert derived.specs == {
+        "own": HparamSpec(type="int", default=0),
+        "base_b": HparamSpec(
+            type="int", default=2, min=0, description="Always inherited."
+        ),
+    }
+
+
+def test_positional_only_parameter_is_not_described():
+    """A node is built from keywords, so such a parameter cannot be set at all."""
+
+    class PositionalOnly(_StopBase):
+        def __init__(self, width: int = 3, /, height: int = 4, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+
+    derived = derive_hparam_specs(PositionalOnly)
+    assert derived.not_described == ("width",)
+    assert derived.specs == {"height": HparamSpec(type="int", default=4)}
+
+
+# ---------------------------------------------------------------------------
+# Annotations and defaults at the edges of the type rules
+# ---------------------------------------------------------------------------
+class UnresolvableBesideOthers(_StopBase):
+    """One annotation that cannot be resolved, beside three that can."""
+
+    def __init__(
+        self,
+        count: int,
+        mode: Literal["a", "b"] = "a",
+        ghost: GhostType | None = None,
+        ratio: float | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+
+
+def test_unresolvable_annotation_leaves_the_other_parameters_their_types():
+    derived = derive_hparam_specs(UnresolvableBesideOthers)
+    assert derived.not_described == ()
+    assert derived.specs == {
+        "count": HparamSpec(type="int", required=True),
+        "mode": HparamSpec(type="enum", choices=["a", "b"], default="a"),
+        "ghost": HparamSpec(type="json", default=None, nullable=True),
+        "ratio": HparamSpec(type="float", default=None, nullable=True),
+    }
+
+
+def test_type_hints_are_resolved_once_per_constructor(monkeypatch):
+    from cuvis_ai_core.utils import hparam_specs
+
+    resolved_for = []
+    real = hparam_specs.get_type_hints
+
+    def counting(obj, *args, **kwargs):
+        resolved_for.append(obj)
+        return real(obj, *args, **kwargs)
+
+    monkeypatch.setattr(hparam_specs, "get_type_hints", counting)
+    derive_hparam_specs(Scalars)
+    assert resolved_for == [Scalars.__init__]
+
+
+def test_bare_tuple_is_json():
+    class BareTuple(_StopBase):
+        def __init__(self, size: tuple = (1, 2), **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+
+    derived = derive_hparam_specs(BareTuple)
+    assert derived.specs == {"size": HparamSpec(type="json", default=[1, 2])}
+
+
+def test_mapping_default_with_keys_that_are_not_strings_is_not_described():
+    """JSON has string keys only; rewriting the keys would change the default."""
+
+    class IntKeys(_StopBase):
+        def __init__(self, table: dict = {1: "a"}, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+
+    derived = derive_hparam_specs(IntKeys)
+    assert derived.not_described == ("table",)
+    assert derived.specs == {}
+
+
+# ---------------------------------------------------------------------------
 # Docstring descriptions
 # ---------------------------------------------------------------------------
 def test_numpy_docstring_description():

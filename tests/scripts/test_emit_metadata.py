@@ -379,13 +379,18 @@ class BadParamNode(Node):
 
 def _make_plugin_with_bad_param(tmp_path: Path, monkeypatch) -> tuple[str, Path]:
     """An importable fake plugin with one node whose parameter can't be described."""
+    return _make_plugin(tmp_path, monkeypatch, _BAD_PARAM_NODE_SOURCE, "BadParamNode")
+
+
+def _make_plugin(
+    tmp_path: Path, monkeypatch, source: str, class_name: str
+) -> tuple[str, Path]:
+    """An importable fake plugin holding one node class, and its bare manifest."""
     package = f"bparam_{uuid.uuid4().hex[:8]}"
     root = tmp_path / package
     root.mkdir()
     (root / "__init__.py").write_text("", encoding="utf-8")
-    (root / "node.py").write_text(
-        textwrap.dedent(_BAD_PARAM_NODE_SOURCE), encoding="utf-8"
-    )
+    (root / "node.py").write_text(textwrap.dedent(source), encoding="utf-8")
     monkeypatch.syspath_prepend(str(tmp_path))
     importlib.invalidate_caches()
     manifest = tmp_path / f"{package}.yaml"
@@ -394,10 +399,77 @@ def _make_plugin_with_bad_param(tmp_path: Path, monkeypatch) -> tuple[str, Path]
             {
                 "name": package,
                 "path": f"./{package}",
-                "capabilities": [{"class_name": f"{package}.node.BadParamNode"}],
+                "capabilities": [{"class_name": f"{package}.node.{class_name}"}],
             },
             sort_keys=False,
         ),
         encoding="utf-8",
     )
     return package, manifest
+
+
+# A node whose defaults, choices and one parameter name are text for a YAML 1.2
+# reader and a boolean or a number for a YAML 1.1 reader such as PyYAML.
+_AMBIGUOUS_TEXT_NODE_SOURCE = """
+from typing import Literal
+
+from cuvis_ai_core.node.node import Node
+from cuvis_ai_schemas.pipeline import PortSpec
+import torch
+
+
+class AmbiguousTextNode(Node):
+    INPUT_SPECS = {"data": PortSpec(dtype=torch.float32, shape=(-1,))}
+    OUTPUT_SPECS = {"out": PortSpec(dtype=torch.float32, shape=(-1,))}
+
+    def __init__(
+        self,
+        mode: Literal["on", "off"] = "off",
+        answer: str = "no",
+        ratio: str = "1:20",
+        on: bool = True,
+        **kwargs,
+    ):
+        super().__init__(mode=mode, answer=answer, ratio=ratio, on=on, **kwargs)
+
+    def forward(self, data, **kwargs):
+        return {"out": data}
+"""
+
+
+def test_emit_quotes_text_a_yaml_1_1_reader_would_retype(tmp_path, monkeypatch):
+    """What the tool writes has to load with the runtime's reader, which is PyYAML."""
+    _, manifest = _make_plugin(
+        tmp_path, monkeypatch, _AMBIGUOUS_TEXT_NODE_SOURCE, "AmbiguousTextNode"
+    )
+    assert emit(manifest, check=False) is True
+
+    doc = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    assert doc["capabilities"][0]["hparams"] == {
+        "mode": {"type": "enum", "default": "off", "choices": ["on", "off"]},
+        "answer": {"type": "str", "default": "no"},
+        "ratio": {"type": "str", "default": "1:20"},
+        "on": {"type": "bool", "default": True},
+    }
+    load_plugin_manifest(manifest)
+    assert emit(manifest, check=True, strict=True) is True
+
+
+def test_emit_check_reads_the_manifest_as_the_runtime_loader_does(
+    tmp_path, monkeypatch
+):
+    """A plain ``off`` written by hand is a boolean at run time: the check says so."""
+    _, manifest = _make_plugin(
+        tmp_path, monkeypatch, _AMBIGUOUS_TEXT_NODE_SOURCE, "AmbiguousTextNode"
+    )
+    emit(manifest, check=False)
+    text = manifest.read_text(encoding="utf-8")
+    assert 'default: "off"' in text
+    manifest.write_text(
+        text.replace('default: "off"', "default: off"), encoding="utf-8"
+    )
+
+    assert emit(manifest, check=True) is False
+    # Writing again repairs it.
+    assert emit(manifest, check=False) is True
+    assert emit(manifest, check=True) is True

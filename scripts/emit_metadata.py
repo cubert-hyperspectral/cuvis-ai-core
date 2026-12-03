@@ -53,8 +53,10 @@ from typing import Any
 
 import numpy as np
 import torch
+import yaml
 from loguru import logger
 from ruamel.yaml import YAML
+from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 
 from cuvis_ai_core.utils.hparam_specs import derive_hparam_specs, doc_summary_for
 from cuvis_ai_core.utils.icon_helpers import get_node_icon
@@ -311,7 +313,37 @@ def _entry_to_manifest_dict(entry: PluginCapabilityEntry) -> dict:
     if full.get("doc_summary"):
         out["doc_summary"] = full["doc_summary"]
     out["hparams"] = _hparams_to_manifest_dict(entry.hparams or {})
-    return out
+    return _quote_for_yaml1_1(out)
+
+
+# The writer (ruamel) speaks YAML 1.2; the runtime reads manifests with PyYAML,
+# which speaks YAML 1.1. Text such as ``off``, ``no`` or ``1:20`` is plain text
+# for the first and a boolean or a number for the second.
+_YAML_1_2 = YAML(typ="safe", pure=True)
+
+
+def _retyped_by_yaml1_1(text: str) -> bool:
+    """Whether ``text``, written without quotes, is text for the writer only."""
+    try:
+        return isinstance(_YAML_1_2.load(text), str) and not isinstance(
+            yaml.safe_load(text), str
+        )
+    except Exception:
+        return False  # no plain scalar: the writer quotes it by itself
+
+
+def _quote_for_yaml1_1(value: Any) -> Any:
+    """``value`` with every string, mapping keys included, that needs quotes for PyYAML."""
+    if isinstance(value, str):
+        return DoubleQuotedScalarString(value) if _retyped_by_yaml1_1(value) else value
+    if isinstance(value, list):
+        return [_quote_for_yaml1_1(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            _quote_for_yaml1_1(key): _quote_for_yaml1_1(item)
+            for key, item in value.items()
+        }
+    return value
 
 
 # Fields of a PluginWeightEntry that the manifest omits when they hold the default;
@@ -515,7 +547,8 @@ def emit(
     undescribable parameter, the parameter too.
     """
     yaml_rt = _yaml()
-    doc = yaml_rt.load(manifest_path.read_text(encoding="utf-8"))
+    text = manifest_path.read_text(encoding="utf-8")
+    doc = yaml_rt.load(text)
 
     capabilities = (doc or {}).get("capabilities")
     if not capabilities:
@@ -557,14 +590,23 @@ def emit(
             f"{len(failures)}/{len(node_items)} node classes failed; check log above"
         )
 
-    # Drift check: committed node entry (validated) vs freshly introspected one.
+    # Drift check: committed node entry vs freshly introspected one. The committed
+    # entry is taken as the runtime reads it (PyYAML, YAML 1.1), where a plain
+    # `off` is a boolean; one that does not validate that way is out of sync.
+    runtime_items = (yaml.safe_load(text) or {}).get("capabilities") or []
     in_sync = True
-    for item in node_items:
-        fqcn = item["class_name"]
-        fresh = fresh_by_fqcn.get(fqcn)
+    for item, runtime_item in zip(capabilities, runtime_items):
+        if not _is_node_entry(item):
+            continue
+        fresh = fresh_by_fqcn.get(item["class_name"])
         if fresh is None:
             continue  # import failed — leave the committed entry untouched
-        committed = PluginCapabilityEntry.model_validate(_plainify(item))
+        try:
+            committed = PluginCapabilityEntry.model_validate(runtime_item)
+        except ValueError as exc:
+            logger.error(f"{item['class_name']}: the committed entry is invalid: {exc}")
+            in_sync = False
+            continue
         if committed != fresh:
             in_sync = False
 

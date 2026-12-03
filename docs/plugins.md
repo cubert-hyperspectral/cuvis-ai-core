@@ -72,7 +72,8 @@ else as `json`), defaults converted to JSON-safe values (an enum member to its v
 text, a tuple to a list), and a description taken from the class's or the `__init__` method's own
 docstring (a numpy-style `Parameters`/`Attributes` section or a Google-style `Args:` section). A
 parameter whose type cannot be turned into any of the above, not even `json`, is left out of
-`hparams` and printed as "not described" when the tool runs; see
+`hparams` and printed as "not described" when the tool runs, and so is a positional-only
+parameter, which a pipeline cannot set by name; see
 [Keeping the catalog accurate](#keeping-the-catalog-accurate).
 
 A node class narrows what gets derived with two class attributes:
@@ -288,7 +289,9 @@ uv run python -m scripts.emit_metadata --manifest configs/plugins/adaclip.yaml -
 ```
 
 `--check` exits non-zero when the committed metadata, `hparams` included, has drifted from the live
-specs. By default a node class that cannot be imported or derived, or a parameter that cannot be
+specs. It reads the committed manifest the way the runtime does (PyYAML, YAML 1.1), and the tool
+writes text such a reader would take for a boolean or a number (`off`, `no`, `1:20`) in quotes.
+By default a node class that cannot be imported or derived, or a parameter that cannot be
 described as an `HparamSpec`, is skipped (or left out of `hparams`) with a warning, in both write
 and `--check` mode. `--strict` turns either into a hard failure instead, naming the class and, for
 an undescribable parameter, the parameter too: use it in release CI once every plugin's node
