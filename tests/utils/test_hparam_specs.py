@@ -1051,6 +1051,8 @@ def test_unknown_exclude_name_raises():
         ("HPARAM_EXCLUDE", "level", "HPARAM_EXCLUDE"),
         ("HPARAM_EXCLUDE", 5, "HPARAM_EXCLUDE"),
         ("HPARAM_EXCLUDE", {"level": True}, "HPARAM_EXCLUDE"),
+        ("HPARAM_EXCLUDE", [["level"]], "HPARAM_EXCLUDE"),
+        ("HPARAM_EXCLUDE", ["level", 5], "HPARAM_EXCLUDE"),
     ],
 )
 def test_declaration_of_the_wrong_shape_raises(attribute, value, message):
@@ -1324,8 +1326,8 @@ def test_two_argument_super_on_the_own_class_is_a_plain_super_call():
     OwnAnchor(**_spec_defaults(derived))
 
 
-def test_base_call_inside_a_nested_class_is_not_the_constructors_own():
-    """A helper class defined in the constructor makes its own ``super()`` call."""
+def test_base_call_inside_a_nested_class_is_reported():
+    """Whether such a call runs, and on what, is not the text's to say: nothing is guessed."""
 
     class RequiresWidth(_StopBase):
         def __init__(self, width: int, **kwargs: Any) -> None:
@@ -1341,11 +1343,47 @@ def test_base_call_inside_a_nested_class_is_not_the_constructors_own():
             super().__init__(**kwargs)
 
     derived = derive_hparam_specs(DefinesHelper)
-    assert derived.not_described == ()
-    assert derived.specs == {
-        "own": HparamSpec(type="int", default=0),
-        "width": HparamSpec(type="int", required=True),
-    }
+    assert derived.specs == {"own": HparamSpec(type="int", default=0)}
+    assert derived.not_described == ("width",)
+
+
+def test_constructor_borrowed_from_a_base_reports_what_lies_behind_it():
+    """Its ``super()`` starts behind the class it was written in, not behind the borrower."""
+
+    class Far(_StopBase):
+        def __init__(self, far: int = 1) -> None:
+            super().__init__()
+
+    class Mid(Far):
+        def __init__(self, mid: int = 2, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+
+    class Near(Mid):
+        def __init__(self, near: int = 3, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+
+    class Borrows(Near):
+        __init__ = Mid.__init__
+
+    with pytest.raises(TypeError, match="unexpected keyword argument 'near'"):
+        Borrows(near=3)
+    derived = derive_hparam_specs(Borrows)
+    assert list(derived.specs) == ["mid"]
+    assert derived.not_described == ("near", "far")
+
+
+def test_constructor_without_a_signature_cannot_be_read():
+    """Reading it as a constructor without parameters would hide a required one."""
+    import functools
+
+    def shared(self: Any, width: int, **kwargs: Any) -> None:
+        pass
+
+    class Partial(_StopBase):
+        __init__ = functools.partialmethod(shared)
+
+    with pytest.raises(TypeError, match="Partial.__init__"):
+        derive_hparam_specs(Partial)
 
 
 # ---------------------------------------------------------------------------
@@ -1515,6 +1553,78 @@ class RebindsTheClassItAnchorsOn(ThreeNames):
         super(RebindsTheClassItAnchorsOn, self).__init__(a=10, **kwargs)
 
 
+class RebindsItsReceiverInAWith(ThreeNames):
+    def __init__(self, own: int = 0, **kwargs: Any) -> None:
+        with open(__file__) as self:
+            self.close()
+        super().__init__(**kwargs)
+
+
+class RebindsItsArgsInALoop(ThreeNames):
+    def __init__(self, own: int = 0, *args: Any, **kwargs: Any) -> None:
+        for args in [(1,)]:
+            pass
+        super().__init__(*args, **kwargs)
+
+
+class RebindsItsArgsInAnExceptClause(ThreeNames):
+    def __init__(self, own: int = 0, *args: Any, **kwargs: Any) -> None:
+        try:
+            pass
+        except ValueError as args:
+            raise TypeError("refused") from args
+        super().__init__(*args, **kwargs)
+
+
+class DeletesItsArgs(ThreeNames):
+    def __init__(self, own: int = 0, *args: Any, **kwargs: Any) -> None:
+        del args
+        super().__init__(**kwargs)
+
+
+class ImportsSomethingAsSuper(ThreeNames):
+    def __init__(self, own: int = 0, **kwargs: Any) -> None:
+        import functools as super
+
+        super().__init__(**kwargs)
+
+
+class DefinesAFunctionNamedSuper(ThreeNames):
+    def __init__(self, own: int = 0, **kwargs: Any) -> None:
+        def super() -> Any:
+            return _Helper()
+
+        super().__init__(**kwargs)
+
+
+class TakesAParameterNamedSuper(ThreeNames):
+    """``super`` is the caller's value here, whatever the body seems to say."""
+
+    HPARAM_EXCLUDE = ("super",)
+
+    def __init__(self, own: int = 0, super: Any = _Helper, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+class CallsItsBaseInADefaultOfANestedFunction(ThreeNames):
+    """A default runs where the function is defined, so this call binds ``a`` first."""
+
+    def __init__(self, own: int = 0, **kwargs: Any) -> None:
+        def helper(value: Any = super().__init__(a=1, **kwargs)) -> Any:
+            return value
+
+        super().__init__(**kwargs)
+
+
+class CallsItsBaseInANestedFunction(ThreeNames):
+    def __init__(self, own: int = 0, **kwargs: Any) -> None:
+        def helper() -> None:
+            ThreeNames.__init__(self, a=1)
+
+        helper()
+        super().__init__(**kwargs)
+
+
 def _takes_super_from_an_enclosing_scope() -> type:
     super = _Helper
 
@@ -1554,8 +1664,17 @@ def _calls_through_an_alias_from_outside() -> type:
         (RebindsItsArgs, ("a", "b", "c")),
         (RebindsItsArgsInAPattern, ("a", "b", "c")),
         (RebindsItsArgsInANestedScope, ("a", "b", "c")),
+        (RebindsItsArgsInALoop, ("a", "b", "c")),
+        (RebindsItsArgsInAnExceptClause, ("a", "b", "c")),
+        (DeletesItsArgs, ("a", "b", "c")),
         (RebindsItsReceiver, ("a", "b", "c")),
+        (RebindsItsReceiverInAWith, ("a", "b", "c")),
         (GivesSuperAnotherMeaning, ("a", "b", "c")),
+        (ImportsSomethingAsSuper, ("a", "b", "c")),
+        (DefinesAFunctionNamedSuper, ("a", "b", "c")),
+        (TakesAParameterNamedSuper, ("a", "b", "c")),
+        (CallsItsBaseInADefaultOfANestedFunction, ("a", "b", "c")),
+        (CallsItsBaseInANestedFunction, ("a", "b", "c")),
         (RebindsTheClassItAnchorsOn, ("a", "b", "c")),
         (_takes_super_from_an_enclosing_scope(), ("a", "b", "c")),
         (_calls_through_an_alias_from_outside(), ("a", "b", "c")),

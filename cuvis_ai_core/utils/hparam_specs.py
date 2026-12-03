@@ -280,6 +280,22 @@ def _keyword_receiver(init: Any) -> str | None:
     return None
 
 
+def _is_plain_method(init: Any) -> bool:
+    """Whether ``init`` takes a receiver first and has a signature to read.
+
+    A static or class method has no receiver, so its first parameter would be
+    dropped for one. Something without a signature (a ``partialmethod``) would
+    read as a constructor without parameters.
+    """
+    if isinstance(init, (staticmethod, classmethod)):
+        return False
+    try:
+        inspect.signature(init)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
 def _walk_classes(node_class: type, stop_at: type) -> list[tuple[type, Any]]:
     """``(class, its own __init__ or None)`` pairs the hparam walk visits, leaf first.
 
@@ -301,10 +317,10 @@ def _walk_classes(node_class: type, stop_at: type) -> list[tuple[type, Any]]:
             ):
                 break
         own = _own_init(klass)
-        if isinstance(own, (staticmethod, classmethod)):
+        if own is not None and not _is_plain_method(own):
             raise TypeError(
-                f"{klass.__name__}.__init__ is a {type(own).__name__}: its first "
-                "parameter is no receiver, so its parameters cannot be read."
+                f"{klass.__name__}.__init__ is a {type(own).__name__}, no plain "
+                "method: its parameters cannot be read."
             )
         walked.append((klass, own))
         if own is not None and not _accepts_var_keyword(own):
@@ -402,14 +418,28 @@ def _binds_anew(function_node: ast.AST, names: set[str]) -> bool:
 def _is_the_builtin(function: Any, name: str) -> bool:
     """Whether ``name`` in the body of ``function`` can only be the builtin of that name.
 
-    It is not when an enclosing function or the module defines the name. A
-    binding inside the function itself is ``_binds_anew``'s to find.
+    It is not when the function has the name as a local (a parameter counts),
+    or when an enclosing function or the module defines it.
     """
     code = getattr(function, "__code__", None)
     module_names = getattr(function, "__globals__", None)
     if code is None or module_names is None:
         return False
-    return name not in code.co_freevars and name not in module_names
+    own_names = (*code.co_varnames, *code.co_cellvars, *code.co_freevars)
+    return name not in own_names and name not in module_names
+
+
+def _written_in(function: Any) -> Any:
+    """The class ``function`` was written in, where a ``super()`` without arguments starts.
+
+    ``None`` when the function has no such ``super()``. A constructor a class
+    borrows (``__init__ = Base.__init__``) starts behind the class it was
+    written in, not behind the borrower.
+    """
+    code = getattr(function, "__code__", None)
+    if code is None or "__class__" not in code.co_freevars:
+        return None
+    return function.__closure__[code.co_freevars.index("__class__")].cell_contents
 
 
 def _base_calls(init: Any, klass: type) -> list[_Call] | None:
@@ -424,12 +454,14 @@ def _base_calls(init: Any, klass: type) -> list[_Call] | None:
     ``None`` when the source cannot be read, and when the constructor names an
     ``__init__`` in any other way: a base called by name, ``super`` anchored on
     another class, a positional argument, a constructor kept under another
-    name or named in a string (``getattr(super(), "__init__")``). ``None`` as
-    well when a name the call is read by does not mean what it says: the
-    constructor binds its receiver, its own ``*args`` or ``super`` anew, or
-    ``super`` is a name of the module or of an enclosing function. What such
-    a constructor passes behind its class is not guessed. Calls in functions
-    and classes defined inside the constructor are not read.
+    name or named in a string (``getattr(super(), "__init__")``), or any
+    mention inside a function or class defined in the constructor, where the
+    text does not say whether and when it runs. ``None`` as well when a name
+    the call is read by does not mean what it says: the constructor binds its
+    receiver, its own ``*args`` or ``super`` anew, ``super`` is a parameter or
+    a name of the module or of an enclosing function, or the constructor was
+    written in another class than ``klass``. What such a constructor passes
+    behind its class is not guessed.
     """
     try:
         tree = ast.parse(textwrap.dedent(inspect.getsource(init)))
@@ -468,7 +500,7 @@ def _base_calls(init: Any, klass: type) -> list[_Call] | None:
         ):
             return False
         if not node.args:
-            return True
+            return _written_in(function) is klass
         if len(node.args) != 2:
             return False
         anchor, instance = node.args
@@ -488,14 +520,17 @@ def _base_calls(init: Any, klass: type) -> list[_Call] | None:
             and node.value.id == own_star
         )
 
-    scope = list(_own_scope_nodes(function_node))
-    if any(
-        isinstance(node, ast.Constant) and node.value == "__init__" for node in scope
-    ):
-        return None
-    call_of = {id(node.func): node for node in scope if isinstance(node, ast.Call)}
+    # Only a call at the constructor's own level is read. Every mention of an
+    # ``__init__`` is looked up, those in nested scopes too, where none is.
+    call_of = {
+        id(node.func): node
+        for node in _own_scope_nodes(function_node)
+        if isinstance(node, ast.Call)
+    }
     found: list[_Call] = []
-    for node in scope:
+    for node in ast.walk(function_node):
+        if isinstance(node, ast.Constant) and node.value == "__init__":
+            return None
         if not (isinstance(node, ast.Attribute) and node.attr == "__init__"):
             continue
         call = call_of.get(id(node))
@@ -611,12 +646,13 @@ def _validate_declaration_shapes(classes: list[type]) -> None:
                     f"{type(fields).__name__}."
                 )
         exclude = klass.__dict__.get("HPARAM_EXCLUDE")
-        if exclude is not None and not isinstance(
-            exclude, (set, frozenset, list, tuple)
+        if exclude is not None and not (
+            isinstance(exclude, (set, frozenset, list, tuple))
+            and all(isinstance(name, str) for name in exclude)
         ):
             raise HparamDeclarationError(
                 f"{klass.__name__}.HPARAM_EXCLUDE has to be a set, list or tuple of "
-                f"parameter names, not a {type(exclude).__name__}."
+                f"parameter names, not {exclude!r}."
             )
 
 

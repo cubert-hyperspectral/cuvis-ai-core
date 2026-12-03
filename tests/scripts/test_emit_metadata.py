@@ -474,21 +474,23 @@ class WrongDeclarationNode(Node):
 
 
 @pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("strict", [False, True])
 @pytest.mark.parametrize(
     ("declaration", "named"),
     [
-        ('{"treshold": {"min": 0.0}}', "treshold"),
-        ('{"threshold": None}', "threshold"),
+        ('HPARAM_SPECS = {"treshold": {"min": 0.0}}', "treshold"),
+        ('HPARAM_SPECS = {"threshold": None}', "threshold"),
+        ('HPARAM_EXCLUDE = [["threshold"]]', "HPARAM_EXCLUDE"),
     ],
-    ids=["misspelt-name", "entry-that-is-no-mapping"],
+    ids=["misspelt-name", "entry-that-is-no-mapping", "exclude-entry-that-is-no-name"],
 )
-def test_emit_fails_on_a_wrong_declaration_without_strict(
-    tmp_path, monkeypatch, check, declaration, named
+def test_emit_fails_on_a_wrong_declaration_in_every_mode(
+    tmp_path, monkeypatch, check, strict, declaration, named
 ):
-    """A wrong ``HPARAM_SPECS`` is the class's own mistake, not a missing dependency."""
-    source = _WRONG_DECLARATION_NODE_SOURCE.replace(
-        '{"treshold": {"min": 0.0}}', declaration
-    )
+    """A wrong declaration is the class's own mistake, not a missing dependency."""
+    misspelt = 'HPARAM_SPECS = {"treshold": {"min": 0.0}}'
+    assert misspelt in _WRONG_DECLARATION_NODE_SOURCE
+    source = _WRONG_DECLARATION_NODE_SOURCE.replace(misspelt, declaration)
     _, manifest = _make_plugin(tmp_path, monkeypatch, source, "WrongDeclarationNode")
     doc = yaml.safe_load(manifest.read_text(encoding="utf-8"))
     doc["capabilities"].append({"class_name": _NODE_FQCN})
@@ -496,7 +498,7 @@ def test_emit_fails_on_a_wrong_declaration_without_strict(
     before = manifest.read_text(encoding="utf-8")
 
     with pytest.raises(RuntimeError, match=f"WrongDeclarationNode.*{named}"):
-        emit(manifest, check=check)
+        emit(manifest, check=check, strict=strict)
     assert manifest.read_text(encoding="utf-8") == before
 
 
