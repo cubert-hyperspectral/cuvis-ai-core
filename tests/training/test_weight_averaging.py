@@ -123,6 +123,22 @@ def test_first_update_copies_and_constant_decay_without_tau() -> None:
         assert torch.allclose(v, 0.5 * before[k] + 0.5 * live[k])
 
 
+@pytest.mark.parametrize("decay", [0.5, 1.0])
+def test_minus_infinity_in_a_float_buffer_stays_minus_infinity(decay) -> None:
+    """A float buffer with -inf entries (an attention mask) keeps them through every
+    update; an interpolation turns equal -inf entries into NaN."""
+    model = _model()
+    mask = torch.tensor([0.0, -math.inf])
+    model.register_buffer("mask", mask.clone())
+    callback = EMAWeightAveragingCallback(_config(decay=decay, decay_warmup_tau=0.0))
+    trainer = _start(callback, model)
+    for _ in range(3):
+        _optimizer_step(callback, trainer, model)
+
+    assert callback.updates == 3
+    assert torch.equal(callback.averaged["mask"], mask)
+
+
 def test_one_update_per_optimizer_step_not_per_batch() -> None:
     model = _model()
     callback = EMAWeightAveragingCallback(_config())
@@ -826,6 +842,7 @@ def test_standalone_validate_and_test_use_the_saved_average(tmp_path) -> None:
     drain."""
     from cuvis_ai_core.training.config import (
         CallbacksConfig,
+        ModelCheckpointConfig,
         OptimizerConfig,
         TrainingConfig,
     )
@@ -844,7 +861,13 @@ def test_standalone_validate_and_test_use_the_saved_average(tmp_path) -> None:
         default_root_dir=str(tmp_path),
         optimizer=OptimizerConfig(name="sgd", lr=0.3),
         callbacks=CallbacksConfig(
-            ema_weight_averaging=EMAWeightAveragingConfig(decay=0.5)
+            ema_weight_averaging=EMAWeightAveragingConfig(decay=0.5),
+            checkpoint=ModelCheckpointConfig(
+                dirpath=str(tmp_path / "checkpoints"),
+                monitor="val_loss",
+                mode="min",
+                save_top_k=1,
+            ),
         ),
     )
     fit_trainer = GradientTrainer(
@@ -854,13 +877,12 @@ def test_standalone_validate_and_test_use_the_saved_average(tmp_path) -> None:
         training_config=training_config,
     )
     fit_trainer.fit()
-    fit_callback = next(
-        c
-        for c in fit_trainer.trainer.callbacks
-        if isinstance(c, EMAWeightAveragingCallback)
+    best = torch.load(
+        fit_trainer.trainer.checkpoint_callback.best_model_path, weights_only=True
     )
-    weight_name = next(k for k in fit_callback.averaged if k.endswith("weight"))
-    saved_average = float(fit_callback.averaged[weight_name])
+    saved = best["callbacks"][WEIGHT_AVERAGING_STATE_KEY]
+    weight_name = next(k for k in saved["averaged"] if k.endswith("weight"))
+    saved_average = float(saved["averaged"][weight_name])
 
     second_pipeline = CuvisPipeline("ema_standalone_2")
     second_node, second_loss = _Mean(name="mean"), _Loss(name="loss")
@@ -871,12 +893,12 @@ def test_standalone_validate_and_test_use_the_saved_average(tmp_path) -> None:
         loss_nodes=[second_loss],
         training_config=training_config,
     )
-    # A fresh callback loaded from the fit run's saved state stands in for the
-    # restored checkpoint a standalone validate()/test() call would load.
+    # A fresh callback loaded from the best checkpoint's saved state stands in for
+    # the restored checkpoint a standalone validate()/test() call would load.
     averaging_callback = EMAWeightAveragingCallback(
         training_config.callbacks.ema_weight_averaging
     )
-    averaging_callback.load_state_dict(fit_callback.state_dict())
+    averaging_callback.load_state_dict(saved)
     validate_trainer = SimpleNamespace(global_step=0, current_epoch=0)
     live_before = float(second_node.weight)
     from pytorch_lightning.trainer.states import TrainerFn
@@ -1319,11 +1341,70 @@ def test_validate_after_fit_scores_the_restored_pipeline(tmp_path) -> None:
     assert float(node.weight.detach()) == pytest.approx(after_fit)
 
 
-def test_after_a_fit_a_later_pass_scores_the_module_and_the_state_stays() -> None:
+@needs_weight_averaging_schema
+def test_a_checkpoint_saved_after_the_fit_is_scored_on_its_own_weights(
+    tmp_path,
+) -> None:
+    """A checkpoint saved by hand after the fit holds the module as the post-fit step
+    left it and no average, so validate(ckpt_path=...) scores those weights instead of
+    swapping the callback's last training average over them."""
+    from cuvis_ai_core.training.config import (
+        CallbacksConfig,
+        ModelCheckpointConfig,
+        OptimizerConfig,
+        TrainingConfig,
+    )
+    from cuvis_ai_core.training.trainers import GradientTrainer
+    from cuvis_ai_schemas.training.callbacks import EMAWeightAveragingConfig
+
+    pipeline = CuvisPipeline("ema_checkpoint_after_fit")
+    node, loss = _Mean(name="mean"), _Loss(name="loss")
+    pipeline.connect(node.outputs.out, loss.value)
+    recorder = _EvaluationRecorder(node)
+    trainer = GradientTrainer(
+        pipeline=pipeline,
+        datamodule=_Data(),
+        loss_nodes=[loss],
+        training_config=TrainingConfig(
+            seed=0,
+            max_epochs=3,
+            accelerator="cpu",
+            enable_progress_bar=False,
+            num_sanity_val_steps=0,
+            default_root_dir=str(tmp_path),
+            optimizer=OptimizerConfig(name="sgd", lr=0.3),
+            callbacks=CallbacksConfig(
+                ema_weight_averaging=EMAWeightAveragingConfig(
+                    decay=0.5, update_starting_at_epoch=0
+                ),
+                checkpoint=ModelCheckpointConfig(
+                    dirpath=str(tmp_path / "checkpoints"),
+                    monitor="val_loss",
+                    mode="min",
+                    save_top_k=1,
+                ),
+            ),
+        ),
+        callbacks=[recorder],
+    )
+    trainer.fit()
+    with torch.no_grad():
+        node.weight.fill_(7.0)  # what a post-fit calibration leaves on the module
+    after_fit = tmp_path / "after_fit.ckpt"
+    trainer.trainer.save_checkpoint(str(after_fit))
+
+    saved = torch.load(after_fit, weights_only=True)
+    assert WEIGHT_AVERAGING_STATE_KEY not in (saved.get("callbacks") or {})
+    trainer.validate(ckpt_path=str(after_fit))
+
+    assert recorder.seen == [pytest.approx(7.0)]
+
+
+def test_after_a_fit_a_later_pass_and_checkpoint_carry_no_average() -> None:
     """Once the fit ends the callback stops swapping: a later validate() or test()
-    on the same trainer scores the module as the post-fit step left it. The average
-    stays in the callback state (a checkpoint saved after the fit keeps it), off the
-    training device."""
+    on the same trainer scores the module as the post-fit step left it, and a
+    checkpoint saved then holds no callback state. The average stays readable on the
+    callback, off the training device."""
     from pytorch_lightning.trainer.states import TrainerFn
 
     model = _model()
@@ -1344,9 +1425,9 @@ def test_after_a_fit_a_later_pass_scores_the_module_and_the_state_stays() -> Non
 
     assert callback._live_backup is None
     assert all(torch.equal(_floats(model)[k], restored[k]) for k in restored)
-    state = callback.state_dict()
-    assert state["updates"] == 2
-    assert all(torch.equal(state["averaged"][k], averaged[k].cpu()) for k in averaged)
+    assert callback.state_dict() == {}
+    assert callback.updates == 2
+    assert all(torch.equal(callback.averaged[k], averaged[k].cpu()) for k in averaged)
     assert all(v.device.type == "cpu" for v in callback.averaged.values())
 
 
@@ -1382,6 +1463,39 @@ def test_a_checkpoint_without_an_average_is_scored_on_its_own_weights() -> None:
     callback.on_validation_epoch_start(validating, module_b)
 
     assert bool((module_b[0].weight.detach() == 99.0).all())
+    assert callback._live_backup is None
+
+
+@pytest.mark.parametrize("ending", ["teardown", "on_exception"])
+def test_an_average_loaded_for_a_run_that_never_started_is_dropped(ending) -> None:
+    """validate(ckpt A) whose loop never starts (an empty loader, a failure before
+    on_validation_start) leaves no average of A queued: a later validate() without a
+    checkpoint scores the module as it is."""
+    from pytorch_lightning.trainer.states import TrainerFn
+
+    model = _model()
+    fit_callback = EMAWeightAveragingCallback(_config(decay=0.5, decay_warmup_tau=0.0))
+    trainer = _start(fit_callback, model)
+    _optimizer_step(fit_callback, trainer, model)
+    _optimizer_step(fit_callback, trainer, model)
+    state_a = fit_callback.state_dict()
+
+    callback = EMAWeightAveragingCallback(_config(decay=0.5, decay_warmup_tau=0.0))
+    validating = SimpleNamespace(
+        global_step=0, current_epoch=0, state=SimpleNamespace(fn=TrainerFn.VALIDATING)
+    )
+    module = copy.deepcopy(model)
+    callback.load_state_dict(state_a)
+    if ending == "teardown":
+        callback.teardown(validating, module, stage="validate")
+    else:
+        callback.on_exception(validating, module, RuntimeError("setup failed"))
+    with torch.no_grad():
+        module[0].weight.fill_(99.0)
+    callback.on_validation_start(validating, module)
+    callback.on_validation_epoch_start(validating, module)
+
+    assert bool((module[0].weight.detach() == 99.0).all())
     assert callback._live_backup is None
 
 

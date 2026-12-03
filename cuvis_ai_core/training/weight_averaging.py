@@ -19,9 +19,10 @@ and the average is only kept in the checkpoints
 (``EMAWeightAveragingCallback.state_dict``). An evaluation pass swaps the average in
 only during a fit and during a ``validate()`` or ``test()`` that loaded it from its
 checkpoint; once that run ends (``teardown``) or fails (``on_exception``), a later pass on
-the same trainer scores the module as it is, and the average moves off the training
-device but stays in the callback state. The averaged set is the trainable tensors when the fit starts; a parameter frozen
-later keeps its average, one made trainable later keeps its live value.
+the same trainer scores the module as it is, a checkpoint saved then holds no average, and
+the average moves off the training device but stays readable on the callback. The
+averaged set is the trainable tensors when the fit starts; a parameter frozen later keeps
+its average, one made trainable later keeps its live value.
 
 The epoch-end update is deferred: ``on_train_epoch_end`` only marks it pending for the
 epoch that just ended, and the next ``on_train_epoch_start`` (or ``on_train_end`` for the
@@ -321,8 +322,8 @@ class EMAWeightAveragingCallback(Callback):
         A later ``validate()`` or ``test()`` on the same trainer then scores the module
         as it is (after a fit: as the post-fit step left it, restored and calibrated)
         instead of swapping this run's average back in; a ``ckpt_path`` with its own
-        average loads that one. The average stays in the callback state, so a
-        checkpoint saved after the fit keeps it.
+        average loads that one. The average stays readable on the callback, but a
+        checkpoint saved after the run holds none (see :meth:`state_dict`).
         """
         self._swap_out(pl_module)
         self._release()
@@ -332,9 +333,13 @@ class EMAWeightAveragingCallback(Callback):
 
         Lightning moves the module, not this callback's tensors, to the CPU at the end
         of a run; the average would otherwise hold its copy on the device for as long
-        as the trainer lives (a gRPC session keeps it).
+        as the trainer lives (a gRPC session keeps it). A checkpoint's average that the
+        run loaded but never applied (an evaluation whose loader is empty, a failure
+        before its start hook) is dropped, so a later run without a checkpoint never
+        picks it up.
         """
         self._active = False
+        self._resumed_state = None
         self.averaged = {name: value.cpu() for name, value in self.averaged.items()}
 
     # -- averaging ------------------------------------------------------------------
@@ -352,9 +357,11 @@ class EMAWeightAveragingCallback(Callback):
                 if self.decay_warmup_tau > 0
                 else self.decay
             )
-            # average * d + live * (1 - d), in place: no temporaries per tensor.
-            for name, value in self.averaged.items():
-                value.lerp_(live[name].detach(), 1.0 - d)
+            # average * d + live * (1 - d), in place. Not lerp_: it turns equal -inf
+            # entries (an attention mask) into NaN. d == 1 leaves the average as it is.
+            if d < 1.0:
+                for name, value in self.averaged.items():
+                    value.mul_(d).add_(live[name].detach(), alpha=1.0 - d)
         self.updates += 1
 
     def _swap_in(self, pl_module: torch.nn.Module) -> None:
@@ -381,7 +388,15 @@ class EMAWeightAveragingCallback(Callback):
 
     # -- checkpoint state -----------------------------------------------------------
     def state_dict(self) -> dict[str, Any]:
-        """The average, the update count and the evaluated weights, for the checkpoint."""
+        """The average, the update count and the evaluated weights, for the checkpoint.
+
+        Empty while no run uses the average (Lightning then writes no state for this
+        callback): a checkpoint saved after a fit holds the module as the post-fit step
+        left it, and its average would be swapped over those weights when the
+        checkpoint is evaluated.
+        """
+        if not self._active:
+            return {}
         return {
             "averaged": {
                 name: value.detach().cpu() for name, value in self.averaged.items()
