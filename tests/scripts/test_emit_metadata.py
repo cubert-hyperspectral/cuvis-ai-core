@@ -344,6 +344,18 @@ def test_emit_check_without_strict_skips_a_class_that_cannot_be_imported(
     assert "no_such_package.node.Nope" in logged.getvalue()
 
 
+def test_emit_refuses_a_manifest_whose_classes_all_fail_to_import(tmp_path):
+    """Skipping every class would leave nothing to write and nothing to compare."""
+    manifest = tmp_path / "m.yaml"
+    _write_manifest(manifest, [{"class_name": "no_such_package.node.Nope"}])
+    before = manifest.read_text(encoding="utf-8")
+
+    for check in (False, True):
+        with pytest.raises(RuntimeError, match="All node classes failed to import"):
+            emit(manifest, check=check)
+    assert manifest.read_text(encoding="utf-8") == before
+
+
 def test_float_that_is_not_finite_is_written_the_yaml_1_1_way():
     from scripts.emit_metadata import _yaml1_1_safe_float
 

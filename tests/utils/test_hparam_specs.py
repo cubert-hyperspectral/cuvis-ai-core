@@ -400,11 +400,9 @@ class StopsAtNoKwargs(NoKwargsBase):
     """
 
     def __init__(self, own_thing: int = 1, **kwargs: Any) -> None:
-        # NoKwargsBase.__init__ takes no **kwargs, so it is not even callable
-        # this way in real code; the derivation only inspects signatures, so
-        # this still exercises "stop after a class whose __init__ takes no
-        # **kwargs" without needing this constructor to be truly callable.
-        pass
+        # NoKwargsBase.__init__ takes no **kwargs: what a caller passes arrives
+        # there and travels no further, so the walk ends with that class.
+        super().__init__(**kwargs)
 
 
 class ExcludeAndSpecs(_StopBase):
@@ -945,6 +943,21 @@ def test_hparam_specs_merge_and_promotion_to_enum():
         default="a",
         description="A str promoted to enum via choices.",
     )
+
+
+def test_hparam_specs_choices_on_a_list_parameter_make_it_an_enum_list():
+    class ListChoices(_StopBase):
+        HPARAM_SPECS = {"modes": {"choices": ["fast", "slow"]}}
+
+        def __init__(self, modes: list[str] = ["fast"], **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+
+    derived = derive_hparam_specs(ListChoices)
+    assert derived.specs == {
+        "modes": HparamSpec(
+            type="enum", is_list=True, choices=["fast", "slow"], default=["fast"]
+        )
+    }
 
 
 def test_hparam_specs_inherited_merge_field_by_field():
@@ -1524,6 +1537,151 @@ def test_base_call_inside_a_nested_class_is_not_the_constructors_own():
         "own": HparamSpec(type="int", default=0),
         "width": HparamSpec(type="int", required=True),
     }
+
+
+class RequiresWidthFar(_StopBase):
+    """Requires ``width``."""
+
+    def __init__(self, width: int, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+class FixesWidthMid(RequiresWidthFar):
+    """Binds ``width`` itself."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(width=8, **kwargs)
+
+
+def test_call_of_a_constructor_no_call_reaches_binds_nothing():
+    class JumpsOverTheBinder(FixesWidthMid):
+        def __init__(self, own: int = 0, **kwargs: Any) -> None:
+            super(FixesWidthMid, self).__init__(**kwargs)
+
+    derived = derive_hparam_specs(JumpsOverTheBinder)
+    # FixesWidthMid.__init__ never runs, so nobody binds width: the caller has to.
+    assert derived.not_described == ()
+    assert derived.specs == {
+        "own": HparamSpec(type="int", default=0),
+        "width": HparamSpec(type="int", required=True),
+    }
+    JumpsOverTheBinder(width=4)
+
+
+def test_calls_that_disagree_about_a_name_report_it():
+    class BindsInOneBranch(RequiresWidthFar):
+        def __init__(self, fixed: bool = False, **kwargs: Any) -> None:
+            if fixed:
+                super().__init__(width=8, **kwargs)
+            else:
+                super().__init__(**kwargs)
+
+    derived = derive_hparam_specs(BindsInOneBranch)
+    assert list(derived.specs) == ["fixed"]
+    assert derived.not_described == ("width",)
+
+
+def test_constructor_without_a_base_call_reports_what_lies_behind_it():
+    class NeverCallsBase(WalkBase):
+        def __init__(self, own: int = 0, **kwargs: Any) -> None:
+            self.own = own
+
+    derived = derive_hparam_specs(NeverCallsBase)
+    assert list(derived.specs) == ["own"]
+    assert derived.not_described == ("base_a", "base_b")
+
+
+def test_base_call_that_keeps_the_kwargs_offers_nothing_behind_it():
+    """The source decides it: nothing a caller passes arrives behind the call."""
+
+    class KeepsKwargs(WalkBase):
+        def __init__(self, own: int = 0, **kwargs: Any) -> None:
+            super().__init__()
+            self.extra = kwargs
+
+    derived = derive_hparam_specs(KeepsKwargs)
+    assert derived.not_described == ()
+    assert list(derived.specs) == ["own"]
+    KeepsKwargs(**_spec_defaults(derived))
+
+
+_EXTRA_BINDINGS = {"a": 5}
+
+
+def test_mapping_the_call_does_not_write_out_leaves_the_names_open():
+    class SpreadsAMapping(ThreeNames):
+        def __init__(self, own: int = 0, **kwargs: Any) -> None:
+            super().__init__(**{**_EXTRA_BINDINGS, "b": 10}, **kwargs)
+
+    derived = derive_hparam_specs(SpreadsAMapping)
+    assert list(derived.specs) == ["own"]
+    # b is bound in plain sight; whether a or c is in the mapping the source does not say.
+    assert derived.not_described == ("a", "c")
+
+
+def test_own_kwargs_spread_inside_a_written_out_mapping_are_passed_on():
+    class SpreadsOwnKwargs(ThreeNames):
+        def __init__(self, own: int = 0, **kwargs: Any) -> None:
+            super().__init__(**{**kwargs, "a": 10})
+
+    derived = derive_hparam_specs(SpreadsOwnKwargs)
+    assert derived.not_described == ()
+    assert list(derived.specs) == ["own", "b", "c"]
+    SpreadsOwnKwargs(**_spec_defaults(derived))
+
+
+def test_written_name_that_fits_two_classes_of_the_chain_is_not_guessed():
+    class Twin(_StopBase):
+        def __init__(self, far: int = 1, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+
+    far_twin = Twin
+
+    class Twin(far_twin):
+        def __init__(self, near: int = 2, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+
+    class CallsATwin(Twin):
+        def __init__(self, own: int = 0, **kwargs: Any) -> None:
+            Twin.__init__(self, near=5, **kwargs)
+
+    derived = derive_hparam_specs(CallsATwin)
+    # Both classes behind are called Twin, and the name is a local one this
+    # module cannot look up: which constructor the call reaches stays open.
+    assert list(derived.specs) == ["own"]
+    assert derived.not_described == ("near", "far")
+
+
+def test_constructor_without_readable_source_reports_what_lies_behind_it():
+    namespace: dict[str, Any] = {"WalkBase": WalkBase}
+    exec(
+        "class Compiled(WalkBase):\n"
+        "    def __init__(self, own: int = 0, **kwargs):\n"
+        "        super().__init__(**kwargs)\n",
+        namespace,
+    )
+
+    derived = derive_hparam_specs(namespace["Compiled"])
+    assert list(derived.specs) == ["own"]
+    assert derived.not_described == ("base_a", "base_b")
+
+
+def test_decorator_that_hides_the_constructor_reports_what_lies_behind_it():
+    def plain_wrapper(function: Any) -> Any:
+        def wrapper(*args: Any, **kwargs: Any) -> None:
+            return function(*args, **kwargs)
+
+        return wrapper
+
+    class Decorated(WalkBase):
+        @plain_wrapper
+        def __init__(self, own: int = 0, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+
+    derived = derive_hparam_specs(Decorated)
+    # The wrapper shows neither the constructor's parameters nor its base call.
+    assert derived.specs == {}
+    assert derived.not_described == ("base_a", "base_b")
 
 
 # ---------------------------------------------------------------------------

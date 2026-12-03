@@ -96,17 +96,25 @@ offers: `description`, `min`, `max` and `choices` override the derived value; `c
 `str`/`int`/`float` parameter promotes it to `enum`. Both are read when deriving specs for a
 builtin node (the gRPC catalog) and for a plugin node (`emit_metadata.py`).
 
-A parameter a class sets itself when it calls a base constructor is left out, since passing it a
-second time fails. The derivation reads that from the constructor's source: keywords, positional
-arguments and mappings written out in the call. What the source of the call does not show (a
-change to `**kwargs` before they are passed on, a mapping built elsewhere, a decorator that hides
-the constructor's signature) is not derived; `HPARAM_EXCLUDE` is the tool for those.
-
-The derivation never guesses. A call is read for the constructor it reaches: `super().__init__(...)`
+A parameter of a base class is offered only when a caller can set it. The derivation reads that
+from the source of each constructor's calls to the constructors behind it: `super().__init__(...)`
 reaches the next one, `super(Other, self).__init__(...)` the one behind `Other`, and
-`Base.__init__(self, ...)` the one of `Base`. Where the source leaves a parameter open (positional
-arguments whose number it does not show, or a base whose constructor no call reaches), that
-parameter is not offered and is printed as "not described", so `--strict` fails on it.
+`Base.__init__(self, ...)` the one of `Base`.
+
+- Offered: every call that reaches the parameter's constructor passes `**kwargs` on and leaves the
+  parameter unbound. This is the usual `super().__init__(..., **kwargs)`.
+- Left out: every such call binds the parameter itself, by keyword, by position or in a mapping
+  written out in the call (passing it a second time would fail), or keeps `**kwargs` to itself.
+- Reported: everything else. The derivation never guesses, so such a parameter is not offered and
+  is printed as "not described", and `--strict` fails on it. That covers positional arguments whose
+  number the source does not show, a mapping unpacked into the call that is not written out there,
+  two calls that disagree (one in each branch of an `if`), a constructor no call reaches, a
+  constructor whose source cannot be read, and a decorator that hides the constructor.
+
+One thing the source of a call does not show at all: a change to `**kwargs` before they are passed
+on (`kwargs.pop(...)`, a helper that edits them). A parameter removed that way is still offered;
+list it in `HPARAM_EXCLUDE`. `HPARAM_EXCLUDE` also silences a report for a parameter that is not
+meant to be set.
 
 The `capabilities` list **is** the plugin's node catalog: the server enumerates it for the node
 palette without importing any plugin code.
@@ -310,8 +318,9 @@ By default a node class that cannot be imported or derived, or a parameter that 
 described as an `HparamSpec`, is skipped (or left out of `hparams`) with a warning, in both write
 and `--check` mode. `--strict` turns either into a hard failure instead, naming the class and, for
 an undescribable parameter, the parameter too: use it in release CI once every plugin's node
-classes are expected to fully introspect. `data_module` entries carry no palette metadata and are
-left untouched.
+classes are expected to fully introspect. A manifest whose node classes all fail to import is
+refused in either mode, since nothing would be left to write or to compare. `data_module` entries
+carry no palette metadata and are left untouched.
 
 ## See also
 
