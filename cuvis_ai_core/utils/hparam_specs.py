@@ -25,6 +25,7 @@ import re
 import textwrap
 import types
 from collections.abc import Iterable as ABCIterable
+from collections.abc import Iterator
 from collections.abc import Mapping as ABCMapping
 from collections.abc import Sequence as ABCSequence
 from dataclasses import dataclass, field
@@ -288,77 +289,168 @@ _POSITIONAL_KINDS = (
 )
 
 
-def _fixed_by_base_calls(
-    init: Any, behind: list[tuple[type, list[str]]], star_may_hold_values: bool
-) -> tuple[set[str], bool]:
-    """Names ``init`` binds itself when it calls a constructor behind its own class.
+@dataclass
+class _BaseCalls:
+    """What a constructor settles when it calls the constructors behind its class.
 
-    ``behind`` holds the classes behind ``init``'s own, nearest first, each with
-    the names the constructor a call on it reaches takes by position (its own,
-    or the next one's when it defines none). ``super().__init__(...)`` and
-    ``super(Cls, self).__init__(...)`` call the nearest one;
-    ``Base.__init__(self, ...)`` calls the one it names, and an ``__init__``
-    call on anything else is no constructor call of the chain.
-    ``star_may_hold_values`` says that a class above passes positional
-    arguments on, so this constructor's own ``*args`` is not known to be empty.
-
-    Returns the bound names and whether a call passes positional arguments
-    on. Both are empty when the source is unavailable or unparsable: nothing
-    is excluded this way then.
+    ``fixed`` and ``unsure`` map a name to the first place behind the calling
+    class (0 is the nearest class) from which it holds. A fixed name is bound
+    by a call. An unsure one is bound or free depending on something the
+    source does not show. ``skipped`` holds the places of classes whose own
+    constructor no call reaches. Unsure names and the parameters of a skipped
+    constructor are reported, never offered.
     """
+
+    fixed: dict[str, int] = field(default_factory=dict)
+    unsure: dict[str, int] = field(default_factory=dict)
+    skipped: set[int] = field(default_factory=set)
+    passes_positional: bool = False
+
+
+_NESTED_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+
+
+def _own_scope_nodes(node: ast.AST) -> Iterator[ast.AST]:
+    """The nodes below ``node`` in source order, without the bodies of scopes nested in it."""
+    for child in ast.iter_child_nodes(node):
+        yield child
+        if not isinstance(child, _NESTED_SCOPES):
+            yield from _own_scope_nodes(child)
+
+
+def _base_calls(
+    init: Any,
+    klass: type,
+    behind: list[tuple[type, list[str], bool]],
+    star_may_hold_values: bool,
+) -> _BaseCalls:
+    """What ``init``, the constructor of ``klass``, settles about the constructors behind it.
+
+    ``behind`` holds the classes behind ``klass``, nearest first: the class,
+    the names the constructor a call on it reaches takes by position (its
+    own, or the next one's when it defines none), and whether it defines a
+    constructor itself. ``star_may_hold_values`` says that a class above
+    passes positional arguments on, so this constructor's own ``*args`` is
+    not known to be empty.
+
+    Three forms of call are read. ``super().__init__(...)`` and
+    ``super(klass, self).__init__(...)`` reach the nearest constructor,
+    ``super(Other, self).__init__(...)`` the one behind ``Other``, and
+    ``Base.__init__(self, ...)`` the one of the class it names. An
+    ``__init__`` call on anything else is no constructor call of the chain,
+    and neither is one inside a function or class defined in the constructor.
+
+    A name a call binds by keyword or position is fixed: behind ``klass``
+    altogether when the call also passes ``**kwargs`` on (a second value
+    would arrive at that same call), otherwise from the class the call
+    reaches. A constructor nearer than every call's target is skipped. Without
+    source, and without any such call, nothing is settled this way.
+    """
+    calls = _BaseCalls()
     try:
         tree = ast.parse(textwrap.dedent(inspect.getsource(init)))
     except (OSError, TypeError, SyntaxError):
-        return set(), False
+        return calls
+    if not tree.body or not isinstance(
+        tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)
+    ):
+        return calls
 
     function = inspect.unwrap(init)
     namespace = getattr(function, "__globals__", {})
+    parameters = inspect.signature(function).parameters
     own_star = next(
         (
-            name
-            for name, p in inspect.signature(function).parameters.items()
+            n
+            for n, p in parameters.items()
             if p.kind is inspect.Parameter.VAR_POSITIONAL
         ),
         None,
     )
+    own_kwargs = next(
+        (n for n, p in parameters.items() if p.kind is inspect.Parameter.VAR_KEYWORD),
+        None,
+    )
+    chain = [klass] + [later for later, _, _ in behind]
+    end = len(behind)
 
-    def called_names(receiver: ast.AST) -> tuple[list[str], int] | None:
-        """The positional names of the constructor a call reaches, and the arguments to skip."""
+    def place_of(node: ast.AST) -> int | None:
+        """Where the class ``node`` names sits behind ``klass``; -1 for ``klass`` itself."""
+        resolved = _resolve_dotted(node, namespace)
+        written = getattr(node, "attr", getattr(node, "id", None))
+        for index, candidate in enumerate(chain):
+            if candidate is resolved or (
+                resolved is None and candidate.__name__ == written
+            ):
+                return index - 1
+        return None
+
+    def reached_by(receiver: ast.AST) -> tuple[int, int] | None:
+        """The place a call on ``receiver`` reaches and the arguments to skip.
+
+        ``None`` for a receiver that is no class of the chain, and place -1
+        for a ``super`` anchor the source does not let this function resolve.
+        """
         if (
             isinstance(receiver, ast.Call)
             and isinstance(receiver.func, ast.Name)
             and receiver.func.id == "super"
         ):
-            return behind[0][1], 0
-        resolved = _resolve_dotted(receiver, namespace)
-        written = getattr(receiver, "attr", getattr(receiver, "id", None))
-        for klass, names in behind:
-            if klass is resolved or (resolved is None and klass.__name__ == written):
-                return names, 1  # Base.__init__(self, ...) passes self first
-        return None
+            if not receiver.args:
+                return 0, 0
+            anchor = place_of(receiver.args[0])
+            return (-1 if anchor is None else anchor + 1), 0
+        named = place_of(receiver)
+        if named is None or named < 0:
+            return None
+        return named, 1  # Base.__init__(self, ...) passes self first
 
-    fixed: set[str] = set()
-    passes_positional = False
-    for node in ast.walk(tree):
-        if (
+    targets: set[int] = set()
+    anchor_unknown = False
+    for node in _own_scope_nodes(tree.body[0]):
+        if not (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
             and node.func.attr == "__init__"
         ):
-            called = called_names(node.func.value)
-            if called is not None:
-                names, skip = called
-                bound, positional = _bound_by_position(
-                    node.args[skip:], names, own_star, star_may_hold_values
-                )
-                fixed |= bound
-                passes_positional = passes_positional or positional
-                for keyword in node.keywords:
-                    if keyword.arg is not None:
-                        fixed.add(keyword.arg)
-                    else:
-                        fixed |= _written_out_keys(keyword.value)
-    return fixed, passes_positional
+            continue
+        reached = reached_by(node.func.value)
+        if reached is None:
+            continue
+        target, skip = reached
+        if target < 0:
+            anchor_unknown = True
+            continue
+        targets.add(min(target, end))
+        if target >= end:
+            continue  # reaches nothing of the chain
+        names = behind[target][1]
+        bound, unknown, positional = _bound_by_position(
+            node.args[skip:], names, own_star, star_may_hold_values
+        )
+        calls.passes_positional = calls.passes_positional or positional
+        forwards = False
+        for keyword in node.keywords:
+            if keyword.arg is not None:
+                bound.add(keyword.arg)
+            elif isinstance(keyword.value, ast.Name) and keyword.value.id == own_kwargs:
+                forwards = True
+            else:
+                bound |= _written_out_keys(keyword.value)
+        start = 0 if forwards else target
+        for name in bound:
+            calls.fixed[name] = min(calls.fixed.get(name, start), start)
+        for name in unknown:
+            calls.unsure[name] = min(calls.unsure.get(name, target), target)
+
+    has_constructor = [defines for _, _, defines in behind]
+    if anchor_unknown:
+        calls.skipped = {place for place in range(end) if has_constructor[place]}
+    elif targets:
+        calls.skipped = {
+            place for place in range(min(targets)) if has_constructor[place]
+        }
+    return calls
 
 
 def _resolve_dotted(node: ast.AST, namespace: dict[str, Any]) -> Any:
@@ -376,14 +468,15 @@ def _bound_by_position(
     names: list[str],
     own_star: str | None,
     star_may_hold_values: bool,
-) -> tuple[set[str], bool]:
-    """The names positional call arguments land on, and whether any is passed.
+) -> tuple[set[str], list[str], bool]:
+    """The names positional call arguments land on, those left open, and whether any is passed.
 
     A starred tuple or list written out in the call counts its items. The
     calling constructor's own ``*args`` is empty when it is the entry point,
     since a node is built from keywords. Where the number of values is not
     known (any other starred value, or the constructor's own ``*args`` below
-    a class that passes positions on), every remaining name counts.
+    a class that passes positions on), which of the remaining names are bound
+    is open: they come back as the second value.
     """
     bound: set[str] = set()
     position = 0
@@ -399,11 +492,10 @@ def _bound_by_position(
             else:
                 count = None
         if count is None:
-            bound.update(names[position:])
-            return bound, True
+            return bound, names[position:], True
         bound.update(names[position : position + count])
         position += count
-    return bound, position > 0
+    return bound, [], position > 0
 
 
 def _written_out_keys(node: ast.AST) -> set[str]:
@@ -605,7 +697,7 @@ def _allows_none(annotation: Any) -> bool:
     return get_origin(unwrapped) is Literal and None in get_args(unwrapped)
 
 
-def _resolve_type(annotation: Any) -> _TypeResolution:  # noqa: PLR0911
+def _resolve_type(annotation: Any) -> _TypeResolution:
     """Resolve an annotation (already unwrapped of ``Annotated``) to a ``_TypeResolution``."""
     annotation = _unwrap_annotated(annotation)
 
@@ -709,7 +801,9 @@ def _convert_default(value: Any) -> Any:
     if isinstance(value, Enum):
         return _convert_default(value.value)
     if isinstance(value, Path):
-        return str(value)
+        # The same text on every platform, so a manifest written on Windows
+        # passes the drift check on Linux.
+        return value.as_posix()
     if isinstance(value, (tuple, list)):
         return [_convert_default(v) for v in value]
     if isinstance(value, dict):
@@ -906,7 +1000,8 @@ def derive_hparam_specs(node_class: type) -> DerivedHparams:
     the chain already offers; ``choices`` there promotes a ``str``/``int``/
     ``float`` parameter to ``enum``. The subclass wins on a repeated name.
     A positional-only parameter is reported as not described: a node is
-    built from keywords.
+    built from keywords. So is a parameter the source of a base constructor
+    call leaves open (see ``_base_calls``): it is never offered on a guess.
 
     Returns the specs in signature order (the leaf class's own parameters
     first) and the names of parameters no :class:`HparamSpec` could be built
@@ -939,20 +1034,33 @@ def derive_hparam_specs(node_class: type) -> DerivedHparams:
         reached[klass] = names
 
     own_params = {klass: list(params) for klass, params in declared.items()}
+    unsure_names: dict[str, None] = {}  # in the order met; reported below
     positions_passed_on = False
-    for index, (_, init) in enumerate(walked):
-        behind = [(klass, reached[klass]) for klass, _ in walked[index + 1 :]]
-        if init is None or not behind:
+    for index, (klass, init) in enumerate(walked):
+        later = walked[index + 1 :]
+        if init is None or not later:
             continue
-        fixed, passes_positional = _fixed_by_base_calls(
-            init, behind, positions_passed_on
-        )
-        positions_passed_on = positions_passed_on or passes_positional
-        for later_klass, _ in behind:
-            if later_klass in own_params:
-                own_params[later_klass] = [
-                    p for p in own_params[later_klass] if p.name not in fixed
-                ]
+        behind = [
+            (later_klass, reached[later_klass], later_init is not None)
+            for later_klass, later_init in later
+        ]
+        calls = _base_calls(init, klass, behind, positions_passed_on)
+        positions_passed_on = positions_passed_on or calls.passes_positional
+        for place, (later_klass, _) in enumerate(later):
+            if later_klass not in own_params:
+                continue
+            kept = []
+            for param in own_params[later_klass]:
+                if calls.fixed.get(param.name, place + 1) <= place:
+                    continue
+                if (
+                    place in calls.skipped
+                    or calls.unsure.get(param.name, place + 1) <= place
+                ):
+                    unsure_names[param.name] = None
+                    continue
+                kept.append(param)
+            own_params[later_klass] = kept
 
     # Signature order, leaf first. On a repeated name the subclass's own
     # declaration is the one a caller reaches, so it is the one described.
@@ -991,6 +1099,12 @@ def derive_hparam_specs(node_class: type) -> DerivedHparams:
             not_described.append(name)
         else:
             specs[name] = spec
+
+    # A name the source of a base constructor call leaves open is reported like
+    # one nothing can describe, unless a nearer class offers it or it is excluded.
+    not_described.extend(
+        name for name in unsure_names if name not in offered and name not in excluded
+    )
 
     return DerivedHparams(specs=specs, not_described=tuple(not_described))
 

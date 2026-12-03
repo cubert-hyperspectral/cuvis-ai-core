@@ -69,7 +69,8 @@ names a package index (`PackagePluginSource`) must declare `hparams` on every no
 from the signature's annotations (`int`, `float`, `bool`, `str`, `Path`, an `Enum`, a
 `Literal[...]` of strings or numbers, a list/sequence/tuple of one of those, or `Any`/anything
 else as `json`), defaults converted to JSON-safe values (an enum member to its value, a `Path` to
-text, a tuple to a list), and a description taken from the class's or the `__init__` method's own
+text with forward slashes on every platform, a tuple to a list), and a description taken from the
+class's or the `__init__` method's own
 docstring (a numpy-style `Parameters`/`Attributes` section or a Google-style `Args:` section). A
 node has to accept its own defaults in that JSON form, since it is the form a pipeline YAML carries:
 a constructor that needs the enum member, the `Path` or the tuple itself converts the value it is
@@ -100,6 +101,12 @@ second time fails. The derivation reads that from the constructor's source: keyw
 arguments and mappings written out in the call. What the source of the call does not show (a
 change to `**kwargs` before they are passed on, a mapping built elsewhere, a decorator that hides
 the constructor's signature) is not derived; `HPARAM_EXCLUDE` is the tool for those.
+
+The derivation never guesses. A call is read for the constructor it reaches: `super().__init__(...)`
+reaches the next one, `super(Other, self).__init__(...)` the one behind `Other`, and
+`Base.__init__(self, ...)` the one of `Base`. Where the source leaves a parameter open (positional
+arguments whose number it does not show, or a base whose constructor no call reaches), that
+parameter is not offered and is printed as "not described", so `--strict` fails on it.
 
 The `capabilities` list **is** the plugin's node catalog: the server enumerates it for the node
 palette without importing any plugin code.

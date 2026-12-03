@@ -791,14 +791,11 @@ def test_default_conversions():
         default="green",
         description="An Enum member default, converted to its value.",
     )
-    # A fixed, platform-specific literal (not re-derived from str(Path(...)),
-    # which would compare the implementation's own conversion to itself):
-    # _convert_default's Path branch is plain str(value), so a Path("a/b")
-    # prints with this platform's separator, '\\' on Windows and '/' elsewhere.
-    expected_as_path = "a\\b" if sys.platform == "win32" else "a/b"
+    # The same text on every platform: a manifest written on Windows has to
+    # pass the drift check on Linux, so the separator is always "/".
     assert derived.specs["as_path"] == HparamSpec(
         type="str",
-        default=expected_as_path,
+        default="a/b",
         description="A Path default, converted to text.",
     )
     assert derived.specs["as_none"] == HparamSpec(
@@ -1378,6 +1375,158 @@ def test_receiver_is_left_out_whatever_it_is_called():
 
 
 # ---------------------------------------------------------------------------
+# Where the source of a call does not decide a name, the name is reported
+# ---------------------------------------------------------------------------
+
+
+class RequiredPair(_StopBase):
+    """Two required parameters a class above may bind by position."""
+
+    def __init__(self, a: int, b: int, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+class ForwardsToRequiredPair(RequiredPair):
+    """Takes nothing itself and passes ``*args`` on."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+
+
+def test_positions_of_unknown_number_are_reported_not_guessed():
+    """How many values ``*args`` holds is not in this constructor's source."""
+
+    class PassesOnePosition(ForwardsToRequiredPair):
+        def __init__(self, own: int = 0, **kwargs: Any) -> None:
+            super().__init__(10, **kwargs)
+
+    derived = derive_hparam_specs(PassesOnePosition)
+    assert list(derived.specs) == ["own"]
+    # ``b`` is still required: leaving it out without a word would publish a
+    # node nobody can build, and --strict could not see it.
+    assert derived.not_described == ("a", "b")
+
+
+class SkippedMid(_StopBase):
+    """The class a two-argument ``super`` jumps over."""
+
+    def __init__(self, a: int = 1, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+class BehindSkippedMid(_StopBase):
+    """The class such a call reaches."""
+
+    def __init__(self, b: int = 2, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+class _SkipChain(SkippedMid, BehindSkippedMid):
+    """Orders the two classes: ``SkippedMid`` first, ``BehindSkippedMid`` behind it."""
+
+
+def test_two_argument_super_reaches_the_constructor_behind_its_anchor():
+    class JumpsOverMid(_SkipChain):
+        def __init__(self, own: int = 0, **kwargs: Any) -> None:
+            super(SkippedMid, self).__init__(10, **kwargs)
+
+    derived = derive_hparam_specs(JumpsOverMid)
+    # 10 lands on ``b`` of the class behind the anchor; the constructor that
+    # declares ``a`` never runs, so ``a`` is reported instead of offered.
+    assert list(derived.specs) == ["own"]
+    assert derived.not_described == ("a",)
+    JumpsOverMid(**_spec_defaults(derived))
+
+
+def test_two_argument_super_on_the_own_class_is_a_plain_super_call():
+    class OwnAnchor(ThreeNames):
+        def __init__(self, own: int = 0, **kwargs: Any) -> None:
+            super(OwnAnchor, self).__init__(a=10, **kwargs)
+
+    derived = derive_hparam_specs(OwnAnchor)
+    assert derived.not_described == ()
+    assert list(derived.specs) == ["own", "b", "c"]
+    OwnAnchor(**_spec_defaults(derived))
+
+
+class SharedNear(_StopBase):
+    """The nearer base: ``shared`` is required here."""
+
+    def __init__(self, shared: int, **kwargs: Any) -> None:
+        self.near_shared = shared
+
+
+class SharedFar(_StopBase):
+    """The farther base declares the same name with a default."""
+
+    def __init__(self, shared: int = 2, **kwargs: Any) -> None:
+        self.far_shared = shared
+
+
+def test_name_bound_in_a_call_on_a_farther_base_stays_free_on_the_nearer_one():
+    class BindsFartherOnly(SharedNear, SharedFar):
+        def __init__(self, own: int = 0, **kwargs: Any) -> None:
+            SharedNear.__init__(self, **kwargs)
+            SharedFar.__init__(self, shared=20)
+
+    derived = derive_hparam_specs(BindsFartherOnly)
+    assert derived.not_described == ()
+    assert derived.specs == {
+        "own": HparamSpec(type="int", default=0),
+        "shared": HparamSpec(type="int", required=True),
+    }
+    node = BindsFartherOnly(shared=3)
+    assert (node.near_shared, node.far_shared) == (3, 20)
+
+
+def test_name_bound_in_a_call_that_also_forwards_kwargs_is_offered_nowhere():
+    """A second value for it would reach that same call through ``**kwargs``."""
+
+    class BindsAndForwards(SharedNear, SharedFar):
+        def __init__(self, own: int = 0, **kwargs: Any) -> None:
+            SharedFar.__init__(self, shared=20, **kwargs)
+
+    derived = derive_hparam_specs(BindsAndForwards)
+    assert "shared" not in derived.specs
+
+
+def test_constructor_no_call_reaches_is_reported_not_offered():
+    class CallsFartherOnly(NamedLeft, NamedRight):
+        def __init__(self, own: int = 0, **kwargs: Any) -> None:
+            NamedRight.__init__(self, **kwargs)
+
+    derived = derive_hparam_specs(CallsFartherOnly)
+    # NamedLeft.__init__ never runs, so nothing can set its ``a``.
+    assert list(derived.specs) == ["own", "b"]
+    assert derived.not_described == ("a",)
+    CallsFartherOnly(**_spec_defaults(derived))
+
+
+def test_base_call_inside_a_nested_class_is_not_the_constructors_own():
+    """A helper class defined in the constructor makes its own ``super()`` call."""
+
+    class RequiresWidth(_StopBase):
+        def __init__(self, width: int, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+
+    class DefinesHelper(RequiresWidth):
+        def __init__(self, own: int = 0, **kwargs: Any) -> None:
+            class Helper(RequiresWidth):
+                def __init__(self) -> None:
+                    super().__init__(width=8)
+
+            self.helper_class = Helper
+            super().__init__(**kwargs)
+
+    derived = derive_hparam_specs(DefinesHelper)
+    assert derived.not_described == ()
+    assert derived.specs == {
+        "own": HparamSpec(type="int", default=0),
+        "width": HparamSpec(type="int", required=True),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Annotations and defaults at the edges of the type rules
 # ---------------------------------------------------------------------------
 def test_list_whose_items_may_be_none_is_json():
@@ -1632,6 +1781,18 @@ def test_every_derived_spec_converts_to_proto(node_class):
     derived = derive_hparam_specs(node_class)
     for name, spec in derived.specs.items():
         hparam_spec_to_proto(name, spec)  # raises on anything the wire cannot carry
+
+
+def test_default_keeps_the_number_it_was_written_as_on_the_wire():
+    """The JSON text carries the default as written, whatever the parameter's type is."""
+
+    class NumbersOnFloat(_StopBase):
+        def __init__(self, ratio: float = 1, exact: float = 1.0, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+
+    derived = derive_hparam_specs(NumbersOnFloat)
+    assert hparam_spec_to_proto("ratio", derived.specs["ratio"]).default_json == "1"
+    assert hparam_spec_to_proto("exact", derived.specs["exact"]).default_json == "1.0"
 
 
 # ---------------------------------------------------------------------------
