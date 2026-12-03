@@ -1409,6 +1409,9 @@ class TestPluginServiceFastHandlers:
         node = next(n for n in resp.nodes if n.class_name == name)
         assert len(node.input_specs) == 0
         assert node.category == cuvis_ai_pb2.NODE_CATEGORY_UNSPECIFIED
+        # No class, no derivation: the parameters are not declared.
+        assert node.hparams_declared is False
+        assert list(node.hparams) == []
 
     def test_list_available_nodes_survives_port_spec_extraction_failure(
         self, monkeypatch

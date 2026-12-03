@@ -25,6 +25,7 @@ import re
 import textwrap
 import types
 from collections.abc import Iterable as ABCIterable
+from collections.abc import Mapping as ABCMapping
 from collections.abc import Sequence as ABCSequence
 from dataclasses import dataclass, field
 from enum import Enum
@@ -268,64 +269,129 @@ def _walk_classes(node_class: type, stop_at: type) -> list[tuple[type, Any]]:
 
 
 # ---------------------------------------------------------------------------
-# super().__init__(...) parsing: which names a class fixes explicitly
+# Calls to a constructor further down: which names a class binds itself
 # ---------------------------------------------------------------------------
-def _explicit_super_kwargs(init: Any, next_params: list[str]) -> set[str]:
-    """Names ``init``'s own source fixes explicitly in a ``super().__init__`` call.
+_POSITIONAL_KINDS = (
+    inspect.Parameter.POSITIONAL_ONLY,
+    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+)
 
-    Recognises ``super().__init__(...)``, ``super(Cls, self).__init__(...)``
-    and ``Base.__init__(self, ...)``. A keyword argument names itself; a
-    positional argument maps by position onto ``next_params`` (the next
-    class's own declared parameters), skipping ``self`` for the
-    ``Base.__init__(self, ...)`` spelling. Returns an empty set when the
-    source is unavailable or unparsable: nothing is excluded this way then.
+
+def _fixed_by_base_calls(init: Any, later: list[tuple[type, list[str]]]) -> set[str]:
+    """Names ``init`` binds itself when it calls a constructor behind its own class.
+
+    ``later`` holds the classes behind ``init``'s own, nearest first, each with
+    the names its constructor takes by position. ``super().__init__(...)`` and
+    ``super(Cls, self).__init__(...)`` call the nearest one;
+    ``Base.__init__(self, ...)`` calls the one it names, and an ``__init__``
+    call on anything else is no constructor call of the chain. Returns an
+    empty set when the source is unavailable or unparsable: nothing is
+    excluded this way then.
     """
-    try:
-        source = textwrap.dedent(inspect.getsource(init))
-    except (OSError, TypeError):
+    if not later:
         return set()
     try:
-        tree = ast.parse(source)
-    except SyntaxError:
+        tree = ast.parse(textwrap.dedent(inspect.getsource(init)))
+    except (OSError, TypeError, SyntaxError):
         return set()
+
+    function = inspect.unwrap(init)
+    namespace = getattr(function, "__globals__", {})
+    own_star = next(
+        (
+            name
+            for name, p in inspect.signature(function).parameters.items()
+            if p.kind is inspect.Parameter.VAR_POSITIONAL
+        ),
+        None,
+    )
+
+    def called_names(receiver: ast.AST) -> tuple[list[str], int] | None:
+        """The positional names of the constructor a call reaches, and the arguments to skip."""
+        if (
+            isinstance(receiver, ast.Call)
+            and isinstance(receiver.func, ast.Name)
+            and receiver.func.id == "super"
+        ):
+            return later[0][1], 0
+        resolved = _resolve_dotted(receiver, namespace)
+        written = getattr(receiver, "attr", getattr(receiver, "id", None))
+        for klass, names in later:
+            if klass is resolved or (resolved is None and klass.__name__ == written):
+                return names, 1  # Base.__init__(self, ...) passes self first
+        return None
 
     fixed: set[str] = set()
-
-    def is_super_or_base_call(value: ast.AST) -> tuple[bool, bool]:
-        """Returns (matched, is_bare_base_form)."""
+    for node in ast.walk(tree):
         if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "__init__"
+        ):
+            called = called_names(node.func.value)
+            if called is not None:
+                names, skip = called
+                fixed |= _bound_by_position(node.args[skip:], names, own_star)
+                fixed |= _bound_by_keyword(node.keywords)
+    return fixed
+
+
+def _resolve_dotted(node: ast.AST, namespace: dict[str, Any]) -> Any:
+    """The object a plain or dotted name stands for in ``namespace``, or ``None``."""
+    if isinstance(node, ast.Name):
+        return namespace.get(node.id)
+    if isinstance(node, ast.Attribute):
+        owner = _resolve_dotted(node.value, namespace)
+        return None if owner is None else getattr(owner, node.attr, None)
+    return None
+
+
+def _bound_by_position(
+    args: list[ast.expr], names: list[str], own_star: str | None
+) -> set[str]:
+    """The names positional call arguments land on.
+
+    A starred tuple or list counts its items. The calling constructor's own
+    ``*args`` is empty, since a node is built from keywords. Behind any other
+    starred value the positions are unknown, so every remaining name counts.
+    """
+    bound: set[str] = set()
+    position = 0
+    for arg in args:
+        if not isinstance(arg, ast.Starred):
+            count = 1
+        elif isinstance(arg.value, (ast.Tuple, ast.List)):
+            count = len(arg.value.elts)
+        elif isinstance(arg.value, ast.Name) and arg.value.id == own_star:
+            continue
+        else:
+            bound.update(names[position:])
+            break
+        bound.update(names[position : position + count])
+        position += count
+    return bound
+
+
+def _bound_by_keyword(keywords: list[ast.keyword]) -> set[str]:
+    """The names keyword call arguments bind, ``**{"a": 1}`` and ``**dict(a=1)`` included."""
+    bound: set[str] = set()
+    for keyword in keywords:
+        value = keyword.value
+        if keyword.arg is not None:
+            bound.add(keyword.arg)
+        elif isinstance(value, ast.Dict):
+            bound.update(
+                key.value
+                for key in value.keys
+                if isinstance(key, ast.Constant) and isinstance(key.value, str)
+            )
+        elif (
             isinstance(value, ast.Call)
             and isinstance(value.func, ast.Name)
-            and value.func.id == "super"
+            and value.func.id == "dict"
         ):
-            return True, False
-        if isinstance(value, ast.Name):
-            return True, True
-        return False, False
-
-    class Visitor(ast.NodeVisitor):
-        """Walks ``init``'s AST, recording names fixed by a base-``__init__`` call."""
-
-        def visit_Call(self, node: ast.Call) -> None:  # noqa: N802
-            """Record the names an ``__init__``-calling expression fixes explicitly."""
-            if isinstance(node.func, ast.Attribute) and node.func.attr == "__init__":
-                matched, is_bare_base = is_super_or_base_call(node.func.value)
-                if matched:
-                    offset = (
-                        1 if is_bare_base else 0
-                    )  # Base.__init__(self, ...) skips self
-                    for position, arg in enumerate(node.args[offset:]):
-                        if isinstance(arg, ast.Starred):
-                            continue
-                        if position < len(next_params):
-                            fixed.add(next_params[position])
-                    for kw in node.keywords:
-                        if kw.arg is not None:
-                            fixed.add(kw.arg)
-            self.generic_visit(node)
-
-    Visitor().visit(tree)
-    return fixed
+            bound.update(item.arg for item in value.keywords if item.arg is not None)
+    return bound
 
 
 # ---------------------------------------------------------------------------
@@ -482,11 +548,16 @@ def _resolve_type(annotation: Any) -> _TypeResolution:  # noqa: PLR0911
     origin = get_origin(annotation)
 
     if origin is Literal:
-        args = get_args(annotation)
-        has_none = None in args
-        classified = _literal_kind(tuple(a for a in args if a is not None))
+        # None is the nullable flag's business; an enum member stands for its value.
+        members = tuple(
+            a.value if isinstance(a, Enum) else a
+            for a in get_args(annotation)
+            if a is not None
+        )
+        classified = _literal_kind(members)
         if classified is None:
-            return _TypeResolution(kind="json" if has_none else "unsupported")
+            json_able = all(isinstance(m, (str, int, float)) for m in members)
+            return _TypeResolution(kind="json" if json_able else "unsupported")
         literal_kind, literal_choices = classified
         return _TypeResolution(kind=literal_kind, choices=literal_choices or None)
 
@@ -509,7 +580,8 @@ def _resolve_type(annotation: Any) -> _TypeResolution:  # noqa: PLR0911
         return (
             _TypeResolution(kind="enum", choices=enum_choices)
             if enum_choices is not None
-            else _TypeResolution(kind="unsupported")
+            # No scalar choices to offer: json carries the value where it can.
+            else _TypeResolution(kind="json")
         )
 
     if origin in (list, ABCSequence, ABCIterable) or annotation in (
@@ -555,8 +627,9 @@ def _resolve_type(annotation: Any) -> _TypeResolution:  # noqa: PLR0911
             )
         return _TypeResolution(kind="json")  # a bare or heterogeneous tuple
 
-    if annotation is dict or origin is dict:
-        return _TypeResolution(kind="json")
+    mapping_like = annotation if origin is None else origin
+    if isinstance(mapping_like, type) and issubclass(mapping_like, ABCMapping):
+        return _TypeResolution(kind="json")  # dict, Mapping, a TypedDict
 
     return _TypeResolution(kind="unsupported")
 
@@ -709,8 +782,11 @@ def _describe_parameter(
 
     if annotation_known:
         resolution = _resolve_type(annotation)
-        members = _is_union(_unwrap_annotated(annotation))
-        if members is not None and type(None) in members:
+        unwrapped = _unwrap_annotated(annotation)
+        members = _is_union(unwrapped)
+        if (members is not None and type(None) in members) or (
+            get_origin(unwrapped) is Literal and None in get_args(unwrapped)
+        ):
             nullable = True
     else:
         resolution = _TypeResolution(kind="unsupported")
@@ -737,13 +813,16 @@ def _describe_parameter(
         else description
     )
 
-    return _build_spec(
-        resolution,
-        required=required,
-        default=default,
-        nullable=nullable,
-        description=full_description,
-    )
+    try:
+        return _build_spec(
+            resolution,
+            required=required,
+            default=default,
+            nullable=nullable,
+            description=full_description,
+        )
+    except RecursionError:
+        return None  # a default that contains itself
 
 
 def _resolved_annotations(init: Any) -> dict[str, Any]:
@@ -811,9 +890,12 @@ def derive_hparam_specs(node_class: type) -> DerivedHparams:
     # That holds for every class behind the call, not only for the next one.
     own_params = {klass: list(params) for klass, params in declared.items()}
     for index, (_, init) in enumerate(inits[:-1]):
-        next_klass = inits[index + 1][0]
-        fixed = _explicit_super_kwargs(init, [p.name for p in declared[next_klass]])
-        for later_klass, _ in inits[index + 1 :]:
+        later = [
+            (klass, [p.name for p in declared[klass] if p.kind in _POSITIONAL_KINDS])
+            for klass, _ in inits[index + 1 :]
+        ]
+        fixed = _fixed_by_base_calls(init, later)
+        for later_klass, _ in later:
             own_params[later_klass] = [
                 p for p in own_params[later_klass] if p.name not in fixed
             ]

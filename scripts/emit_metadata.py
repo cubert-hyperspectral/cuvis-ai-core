@@ -595,7 +595,7 @@ def emit(
     # `off` is a boolean; one that does not validate that way is out of sync.
     runtime_items = (yaml.safe_load(text) or {}).get("capabilities") or []
     in_sync = True
-    for item, runtime_item in zip(capabilities, runtime_items):
+    for item, runtime_item in zip(capabilities, runtime_items, strict=True):
         if not _is_node_entry(item):
             continue
         fresh = fresh_by_fqcn.get(item["class_name"])
@@ -607,7 +607,8 @@ def emit(
             logger.error(f"{item['class_name']}: the committed entry is invalid: {exc}")
             in_sync = False
             continue
-        if committed != fresh:
+        # As JSON text: model equality takes true for 1 and 1 for 1.0.
+        if committed.model_dump_json() != fresh.model_dump_json():
             in_sync = False
 
     # Weights: the plugin's declaration is the source; the manifest is its projection.

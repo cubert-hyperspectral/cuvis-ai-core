@@ -71,7 +71,9 @@ from the signature's annotations (`int`, `float`, `bool`, `str`, `Path`, an `Enu
 else as `json`), defaults converted to JSON-safe values (an enum member to its value, a `Path` to
 text, a tuple to a list), and a description taken from the class's or the `__init__` method's own
 docstring (a numpy-style `Parameters`/`Attributes` section or a Google-style `Args:` section). A
-parameter whose type cannot be turned into any of the above, not even `json`, is left out of
+node has to accept its own defaults in that JSON form, since it is the form a pipeline YAML carries:
+a constructor that needs the enum member, the `Path` or the tuple itself converts the value it is
+given. A parameter whose type cannot be turned into any of the above, not even `json`, is left out of
 `hparams` and printed as "not described" when the tool runs, and so is a positional-only
 parameter, which a pipeline cannot set by name; see
 [Keeping the catalog accurate](#keeping-the-catalog-accurate).

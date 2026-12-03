@@ -179,13 +179,13 @@ def _derive_builtin_hparams(
 
     Raises on a derivation failure; the caller decides how to answer a
     broken class (``hparams_declared=False``, no hparams, node still
-    listed). A name ``derive_hparam_specs`` could not describe is logged at
-    debug level and otherwise ignored: the parameters it could describe
-    still make it onto the wire.
+    listed). A name ``derive_hparam_specs`` could not describe is logged as
+    a warning, once per class, and otherwise ignored: the parameters it
+    could describe still make it onto the wire.
     """
     derived = derive_hparam_specs(node_class)
     if derived.not_described:
-        logger.debug(
+        logger.warning(
             f"Could not derive hparam specs for parameters "
             f"{derived.not_described} of '{node_class.__name__}'"
         )

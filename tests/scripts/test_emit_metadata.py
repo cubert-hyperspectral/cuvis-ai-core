@@ -259,6 +259,42 @@ def test_emit_check_detects_hparams_drift(tmp_path: Path):
         ],
     )
     assert emit(manifest, check=True) is False
+    assert emit(manifest, check=True, strict=True) is False
+
+
+# A node with one parameter of type json and an integer default.
+_JSON_DEFAULT_NODE_SOURCE = """
+from typing import Any
+
+from cuvis_ai_core.node.node import Node
+from cuvis_ai_schemas.pipeline import PortSpec
+import torch
+
+
+class JsonDefaultNode(Node):
+    INPUT_SPECS = {"data": PortSpec(dtype=torch.float32, shape=(-1,))}
+    OUTPUT_SPECS = {"out": PortSpec(dtype=torch.float32, shape=(-1,))}
+
+    def __init__(self, value: Any = 1, **kwargs):
+        super().__init__(value=value, **kwargs)
+
+    def forward(self, data, **kwargs):
+        return {"out": data}
+"""
+
+
+def test_emit_check_tells_true_from_one(tmp_path, monkeypatch):
+    """``True == 1`` in Python; a default of ``true`` is still not the default ``1``."""
+    _, manifest = _make_plugin(
+        tmp_path, monkeypatch, _JSON_DEFAULT_NODE_SOURCE, "JsonDefaultNode"
+    )
+    emit(manifest, check=False)
+    text = manifest.read_text(encoding="utf-8")
+    assert "default: 1}" in text
+    assert emit(manifest, check=True) is True
+
+    manifest.write_text(text.replace("default: 1}", "default: true}"), encoding="utf-8")
+    assert emit(manifest, check=True) is False
 
 
 def test_emit_hparams_round_trip_through_load_plugin_manifest(tmp_path: Path):
@@ -456,7 +492,7 @@ def test_emit_quotes_text_a_yaml_1_1_reader_would_retype(tmp_path, monkeypatch):
 
 
 def test_emit_check_reads_the_manifest_as_the_runtime_loader_does(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, logged
 ):
     """A plain ``off`` written by hand is a boolean at run time: the check says so."""
     _, manifest = _make_plugin(
@@ -470,6 +506,9 @@ def test_emit_check_reads_the_manifest_as_the_runtime_loader_does(
     )
 
     assert emit(manifest, check=True) is False
+    assert "the committed entry is invalid" in logged.getvalue()
+    # An entry that does not validate is drift under --strict too, not a crash.
+    assert emit(manifest, check=True, strict=True) is False
     # Writing again repairs it.
     assert emit(manifest, check=False) is True
     assert emit(manifest, check=True) is True

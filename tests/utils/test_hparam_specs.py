@@ -6,7 +6,8 @@ import subprocess
 import sys
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 import pytest
 from cuvis_ai_schemas.grpc.conversions import hparam_spec_to_proto
@@ -1214,8 +1215,186 @@ def test_positional_only_parameter_is_not_described():
 
 
 # ---------------------------------------------------------------------------
+# What a call to a constructor further down binds
+# ---------------------------------------------------------------------------
+class ThreeNames(_StopBase):
+    """Three parameters a subclass can bind in its own call."""
+
+    def __init__(self, a: int = 1, b: int = 2, c: int = 3, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+def test_starred_tuple_in_the_call_binds_one_name_per_item():
+    class StarredTuple(ThreeNames):
+        def __init__(self, own: int = 0, **kwargs: Any) -> None:
+            super().__init__(*(10, 20), **kwargs)
+
+    derived = derive_hparam_specs(StarredTuple)
+    assert list(derived.specs) == ["own", "c"]
+    StarredTuple(**_spec_defaults(derived))
+
+
+def test_argument_behind_a_star_of_unknown_length_binds_every_later_name():
+    """Where ``100`` lands depends on ``extra``, so none of the names is safe to offer."""
+
+    class UnknownStar(ThreeNames):
+        def __init__(self, extra: list = (), **kwargs: Any) -> None:
+            super().__init__(*extra, 100, **kwargs)
+
+    derived = derive_hparam_specs(UnknownStar)
+    assert list(derived.specs) == ["extra"]
+    UnknownStar(**_spec_defaults(derived))
+
+
+def test_own_var_positional_passed_on_binds_nothing():
+    """A node is built from keywords, so its own ``*args`` is empty."""
+
+    class PassesArgsOn(ThreeNames):
+        def __init__(self, own: int = 0, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+
+    derived = derive_hparam_specs(PassesArgsOn)
+    assert list(derived.specs) == ["own", "a", "b", "c"]
+    PassesArgsOn(**_spec_defaults(derived))
+
+
+def test_keywords_unpacked_from_a_written_out_mapping_are_bound():
+    class UnpackedMapping(ThreeNames):
+        def __init__(self, own: int = 0, **kwargs: Any) -> None:
+            super().__init__(**{"a": 10}, **dict(b=20), **kwargs)
+
+    derived = derive_hparam_specs(UnpackedMapping)
+    assert list(derived.specs) == ["own", "c"]
+    UnpackedMapping(**_spec_defaults(derived))
+
+
+class NamedLeft(_StopBase):
+    """The nearer of two bases."""
+
+    def __init__(self, a: int = 1, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+class NamedRight(_StopBase):
+    """The farther of two bases."""
+
+    def __init__(self, b: int = 2, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+class CallsFartherBaseByName(NamedLeft, NamedRight):
+    """Calls the farther base by name, with a positional argument."""
+
+    def __init__(self, own: int = 0, **kwargs: Any) -> None:
+        NamedLeft.__init__(self, **kwargs)
+        NamedRight.__init__(self, 20)
+
+
+def test_base_called_by_name_binds_that_class_parameter():
+    derived = derive_hparam_specs(CallsFartherBaseByName)
+    assert list(derived.specs) == ["own", "a"]
+    CallsFartherBaseByName(**_spec_defaults(derived))
+
+
+class _Helper:
+    """No class of any chain: calling its ``__init__`` binds nothing."""
+
+    def __init__(self, a: int = 0) -> None:
+        self.a = a
+
+
+def test_init_call_on_an_object_that_is_no_base_binds_nothing():
+    class CallsHelper(ThreeNames):
+        def __init__(self, own: int = 0, **kwargs: Any) -> None:
+            helper = _Helper()
+            helper.__init__(a=5)
+            super().__init__(**kwargs)
+
+    derived = derive_hparam_specs(CallsHelper)
+    assert list(derived.specs) == ["own", "a", "b", "c"]
+
+
+# ---------------------------------------------------------------------------
 # Annotations and defaults at the edges of the type rules
 # ---------------------------------------------------------------------------
+class JsonValued(Enum):
+    """An enum whose values are not scalars, but values JSON carries."""
+
+    A = {"x": 1}
+    B = {"x": 2}
+
+
+class Settings(TypedDict):
+    """A mapping with named keys."""
+
+    threshold: float
+
+
+def test_mapping_annotations_are_json():
+    class Mappings(_StopBase):
+        def __init__(
+            self,
+            weights: Mapping[str, float] = {"a": 0.5},
+            settings: Settings = {"threshold": 0.5},
+            **kwargs: Any,
+        ) -> None:
+            super().__init__(**kwargs)
+
+    derived = derive_hparam_specs(Mappings)
+    assert derived.specs == {
+        "weights": HparamSpec(type="json", default={"a": 0.5}),
+        "settings": HparamSpec(type="json", default={"threshold": 0.5}),
+    }
+
+
+def test_enum_without_scalar_values_is_json_when_json_carries_the_default():
+    class JsonEnum(_StopBase):
+        def __init__(self, value: JsonValued = JsonValued.A, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+
+    derived = derive_hparam_specs(JsonEnum)
+    assert derived.specs == {"value": HparamSpec(type="json", default={"x": 1})}
+
+
+def test_literal_of_enum_members_is_an_enum_of_their_values():
+    class EnumLiteral(_StopBase):
+        def __init__(
+            self,
+            color: Literal[Color.RED, Color.GREEN] = Color.RED,
+            **kwargs: Any,
+        ) -> None:
+            super().__init__(**kwargs)
+
+    derived = derive_hparam_specs(EnumLiteral)
+    assert derived.specs == {
+        "color": HparamSpec(type="enum", choices=["red", "green"], default="red")
+    }
+
+
+def test_literal_that_allows_none_is_nullable():
+    class NullableLiteral(_StopBase):
+        def __init__(self, mode: Literal["fast", None] = "fast", **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+
+    derived = derive_hparam_specs(NullableLiteral)
+    assert derived.specs == {
+        "mode": HparamSpec(type="enum", choices=["fast"], default="fast", nullable=True)
+    }
+
+
+def test_default_that_contains_itself_costs_only_its_own_parameter():
+    cycle: list = []
+    cycle.append(cycle)
+
+    class Cyclic(_StopBase):
+        def __init__(self, value: Any = cycle, count: int = 3, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+
+    derived = derive_hparam_specs(Cyclic)
+    assert derived.not_described == ("value",)
+    assert derived.specs == {"count": HparamSpec(type="int", default=3)}
+
+
 class UnresolvableBesideOthers(_StopBase):
     """One annotation that cannot be resolved, beside three that can."""
 
