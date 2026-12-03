@@ -1527,6 +1527,29 @@ def test_a_checkpoint_without_an_average_is_scored_on_its_own_weights() -> None:
 
     assert bool((module_b[0].weight.detach() == 99.0).all())
     assert callback._live_backup is None
+    # a checkpoint saved now holds B's weights, so it must not carry A's average
+    assert callback.state_dict() == {}
+
+
+def test_live_evaluation_keeps_the_average_in_checkpoints_after_the_fit() -> None:
+    """With evaluate_with: live the average never reaches the module, so checkpoints
+    written at the end of the fit or after it keep it, and a resumed run continues it."""
+    live = _config(decay=0.5, decay_warmup_tau=0.0, evaluate_with="live")
+    model = _model()
+    callback = EMAWeightAveragingCallback(live)
+    trainer = _start(callback, model)
+    _optimizer_step(callback, trainer, model)
+    _optimizer_step(callback, trainer, model)
+    callback.on_train_end(trainer, model)
+    at_train_end = callback.state_dict()
+    callback.teardown(trainer, model, stage="fit")
+    after_fit = callback.state_dict()
+
+    assert at_train_end["updates"] == after_fit["updates"] == 2
+    resumed = EMAWeightAveragingCallback(live)
+    resumed.load_state_dict(after_fit)
+    _start(resumed, copy.deepcopy(model))
+    assert resumed.updates == 2
 
 
 @pytest.mark.parametrize("ending", ["teardown", "on_exception"])
