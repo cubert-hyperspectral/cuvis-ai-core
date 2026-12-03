@@ -609,10 +609,12 @@ def emit(
             )
         return in_sync and weights_in_sync
 
+    # An entry that is not regenerated keeps the object it was loaded as, and with
+    # it its layout: as a plain dict a mapping of scalars would be written on one line.
     new_capabilities = [
         _entry_to_manifest_dict(fresh_by_fqcn[item["class_name"]])
         if _is_node_entry(item) and item["class_name"] in fresh_by_fqcn
-        else _plainify(item)
+        else item
         for item in capabilities
     ]
     doc["capabilities"] = new_capabilities

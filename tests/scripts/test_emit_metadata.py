@@ -113,6 +113,42 @@ def test_emit_leaves_data_module_entries_untouched(tmp_path: Path):
     assert dm[0]["class_name"] == "cuvis_ai_dataloader.data.Cu3sDataModule"
 
 
+def test_emit_keeps_the_layout_of_an_entry_it_does_not_regenerate(tmp_path: Path):
+    """A data module entry made of scalars only stays one key per line.
+
+    The writer puts a mapping of scalars on one line when it is handed a plain dict,
+    so an entry that is passed through has to keep the object it was loaded as.
+    """
+    manifest = tmp_path / "m.yaml"
+    manifest.write_text(
+        textwrap.dedent(
+            f"""\
+            name: cuvis_ai_test_nodes
+            path: "../.."
+            capabilities:
+            - class_name: {_NODE_FQCN}
+            - class_name: pkg.data.MontageColumnDataModule
+              kind: data_module
+              data_module_name: montage_columns
+              category: source
+              doc_summary: One column per item.
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    assert emit(manifest, check=False) is True
+
+    text = manifest.read_text(encoding="utf-8")
+    assert (
+        "- class_name: pkg.data.MontageColumnDataModule\n"
+        "  kind: data_module\n"
+        "  data_module_name: montage_columns\n"
+        "  category: source\n"
+        "  doc_summary: One column per item.\n"
+    ) in text
+
+
 def test_emit_empty_capabilities_errors(tmp_path: Path):
     """A manifest with no capabilities is a hard error."""
     manifest = tmp_path / "m.yaml"
