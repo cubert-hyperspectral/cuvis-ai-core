@@ -1051,6 +1051,34 @@ class TestPluginServiceMetadata:
         assert broken.category == cuvis_ai_pb2.NODE_CATEGORY_UNSPECIFIED
         assert len(broken.icon_svg) > 0
 
+    def test_list_available_nodes_survives_a_docstring_that_raises(self):
+        """A node whose __doc__ raises on access is listed with an empty summary."""
+        session_id = self.session_manager.create_session()
+
+        from cuvis_ai_core.node import Node
+
+        class RaisingDocMeta(type(Node)):
+            @property
+            def __doc__(cls):
+                raise RuntimeError("intentional failure")
+
+        @NodeRegistry.register
+        class RaisingDocNode(Node, metaclass=RaisingDocMeta):
+            INPUT_SPECS = {}
+            OUTPUT_SPECS = {}
+
+            def forward(self, **inputs):
+                return {}
+
+            def load(self, params, serial_dir):
+                pass
+
+        request = cuvis_ai_pb2.ListAvailableNodesRequest(session_id=session_id)
+        response = self.plugin_service.list_available_nodes(request, self.mock_context)
+
+        listed = next(n for n in response.nodes if n.class_name == "RaisingDocNode")
+        assert listed.doc_summary == ""
+
     def test_list_available_nodes_survives_broken_get_category(self):
         """A node whose get_category() raises must still appear with UNSPECIFIED category."""
         session_id = self.session_manager.create_session()

@@ -124,7 +124,8 @@ from the `super().__init__(...)` calls of each constructor in front of it (also 
   is printed as "not described", and `--strict` fails on it. That covers:
     - every other way to reach a base constructor: `Base.__init__(self, ...)`, `super` anchored on
       another class, a positional argument, a constructor kept under another name or named in a
-      string such as `getattr(super(), "__init__")`, and any mention of an `__init__` inside a
+      string such as `getattr(super(), "__init__")`, a call through a variable named `__init__`
+      (`__init__ = Base.__init__` outside the class), and any mention of an `__init__` inside a
       function or class defined in the constructor (its default values included);
     - a mapping unpacked into the call that is no flat literal: a name, a call such as
       `dict(a=1)`, or a mapping with another one spread inside, where the order decides which key
@@ -155,10 +156,15 @@ nor reports:
 - A `__new__` or a metaclass that takes or changes the arguments. The derivation reads `__init__`
   only.
 
-`HPARAM_EXCLUDE` also silences a report for a parameter that is not meant to be set. With that the
-class vouches that its constructor supplies the parameter itself; the derivation cannot check it. A
-constructor that is no plain method (a static or class method, or something without a signature
-such as a `functools.partialmethod`) cannot be read at all: the derivation fails for that class.
+`HPARAM_EXCLUDE` also silences a report for a parameter that is not meant to be set, as long as
+that parameter has a default. With that the class vouches that its constructor supplies the
+parameter itself; the derivation cannot check it. A required parameter stays reported even when
+it is excluded: a node built from the specs could never pass it. When a nearer class declares the
+same name, its declaration is the one a caller reaches and the one that counts: a subclass that
+gives a required base parameter a default and excludes it gets no report. A constructor that is
+no plain method (a static or class method, a callable object, a `functools.partial`, or something without a
+signature such as a `functools.partialmethod`) cannot be read at all: the derivation fails for that
+class.
 
 The `capabilities` list **is** the plugin's node catalog: the server enumerates it for the node
 palette without importing any plugin code.

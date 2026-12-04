@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.21.1 - 2026-12-04
+
+- `ListAvailableNodes` lists a built-in node whose docstring cannot be read (a `__doc__` that raises) with an empty `doc_summary`. The error made the whole answer fail with INTERNAL.
+- `derive_hparam_specs` reports a required base parameter that an unreadable `super().__init__` call may or may not pass on, also when a class lists it in `HPARAM_EXCLUDE`: a node built from the specs could never pass it. `HPARAM_EXCLUDE` still silences such a report for a parameter with a default, and a nearer class that declares the name answers for it: a subclass that gives `depth` a default and excludes it publishes no report for the required `depth` of its base.
+- A constructor that calls a base constructor through a variable named `__init__` (`__init__ = Base.__init__` outside the class) is reported like the other base calls the derivation cannot read: every parameter behind the class is left out and named. Before, a keyword that call binds was offered and building the node from the specs failed with "multiple values".
+- A constructor that is a callable object or a `functools.partial` fails the derivation with `TypeError`, as a static or class method does. Such a constructor gets no receiver, so reading it like a method dropped its first parameter.
+- No class of cuvis-ai or of its plugins uses any of these forms; their specs do not change.
+
 ## 0.21.0 - 2026-12-04
 
 - `ListAvailableNodes` answers with a node's constructor parameters: `NodeInfo.doc_summary` (the first paragraph of the class's docstring), `NodeInfo.hparams` (one `HparamSpec` per parameter: type, default, bounds, choices, a description read from the docstring) and `NodeInfo.hparams_declared`, which a client reads to tell "this node takes no parameters" from "no specs are published for it". For a builtin node core derives the specs itself from the constructor, caches the derivation per class, and answers `hparams_declared=false` with no specs for a class whose derivation fails or leaves a parameter undescribed (logged, the node still listed). For a plugin node `hparams_declared` is true when the manifest's capability entry carries an `hparams` mapping, including an empty one; a manifest with no `hparams` key at all (every manifest written before this release) reads as `hparams_declared=false`.
