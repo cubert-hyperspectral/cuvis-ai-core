@@ -546,7 +546,13 @@ class PluginService:
             )
 
             if node_class is not None:
-                doc_summary = doc_summary_for(node_class)
+                try:
+                    doc_summary = doc_summary_for(node_class)
+                except Exception as e:
+                    logger.opt(exception=True).warning(
+                        f"Failed to read the summary of builtin node '{class_name}': {e}"
+                    )
+                    doc_summary = ""
                 try:
                     derived_hparams = _derive_builtin_hparams(node_class)
                     hparams_declared = derived_hparams is not None

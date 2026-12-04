@@ -288,11 +288,14 @@ def _keyword_receiver(init: Any) -> str | None:
 def _is_plain_method(init: Any) -> bool:
     """Whether ``init`` takes a receiver first and has a signature to read.
 
-    A static or class method has no receiver, so its first parameter would be
-    dropped for one. Something without a signature (a ``partialmethod``) would
-    read as a constructor without parameters.
+    Only a function defined with ``def`` (or a wrapper that keeps one) gets the
+    instance as its first argument. A static or class method, a callable object
+    or a ``functools.partial`` is called without it, so its first parameter
+    would be dropped for a receiver it never gets. Something without a
+    signature (a ``partialmethod``) would read as a constructor without
+    parameters.
     """
-    if isinstance(init, (staticmethod, classmethod)):
+    if not inspect.isfunction(init):
         return False
     try:
         inspect.signature(init)
@@ -536,6 +539,8 @@ def _base_calls(init: Any, klass: type) -> list[_Call] | None:
     for node in ast.walk(function_node):
         if isinstance(node, ast.Constant) and node.value == "__init__":
             return None
+        if isinstance(node, ast.Name) and node.id == "__init__":
+            return None  # a constructor bound to a name elsewhere
         if not (isinstance(node, ast.Attribute) and node.attr == "__init__"):
             continue
         call = call_of.get(id(node))
@@ -1134,7 +1139,9 @@ def derive_hparam_specs(node_class: type) -> DerivedHparams:
     # and nothing arrives when it keeps **kwargs to itself. That holds for
     # every class behind the call, not only for the next one.
     own_params = {klass: list(params) for klass, params in declared.items()}
-    unsure_names: dict[str, None] = {}  # in the order met; reported below
+    # In the order met; reported below. The first declaration met decides
+    # whether the name has a default.
+    unsure: dict[str, inspect.Parameter] = {}
     for index, (klass, init) in enumerate(walked):
         behind = [later for later, _ in walked[index + 1 :] if later in own_params]
         if init is None or not behind:
@@ -1152,7 +1159,7 @@ def derive_hparam_specs(node_class: type) -> DerivedHparams:
                 if verdict == "free":
                     kept.append(param)
                 elif verdict == "open":
-                    unsure_names[param.name] = None
+                    unsure.setdefault(param.name, param)
             own_params[later] = kept
 
     # Signature order, leaf first. On a repeated name the subclass's own
@@ -1203,9 +1210,14 @@ def derive_hparam_specs(node_class: type) -> DerivedHparams:
             specs[name] = spec
 
     # A name the source of a base constructor call leaves open is reported like
-    # one nothing can describe, unless a nearer class offers it or it is excluded.
+    # one nothing can describe, unless a nearer class offers it. HPARAM_EXCLUDE
+    # silences the report only for a parameter with a default: a required one
+    # that nobody can pass would make every node built from the specs fail.
     not_described.extend(
-        name for name in unsure_names if name not in offered and name not in excluded
+        name
+        for name, param in unsure.items()
+        if name not in offered
+        and (name not in excluded or param.default is inspect.Parameter.empty)
     )
 
     return DerivedHparams(specs=specs, not_described=tuple(not_described))

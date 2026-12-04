@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import subprocess
 import sys
 from enum import Enum
@@ -1402,6 +1403,84 @@ def test_constructor_that_is_no_plain_method_cannot_be_read(wrapper):
     odd = type("OddConstructor", (_StopBase,), {"__init__": wrapper(init)})
     with pytest.raises(TypeError, match="OddConstructor.__init__"):
         derive_hparam_specs(odd)
+
+
+class _CallableConstructor:
+    """An object that is called in place of a constructor method."""
+
+    def __call__(self, node: Any, width: int = 2, **kwargs: Any) -> None:
+        pass
+
+
+def _constructor_function(node: Any, width: int = 2, **kwargs: Any) -> None:
+    pass
+
+
+@pytest.mark.parametrize(
+    "constructor",
+    [_CallableConstructor(), functools.partial(_constructor_function)],
+    ids=["callable-object", "partial"],
+)
+def test_constructor_that_is_a_callable_object_cannot_be_read(constructor):
+    """Python passes no receiver to such a constructor, so its first parameter is a real one."""
+    odd = type("CallableConstructor", (_StopBase,), {"__init__": constructor})
+    with pytest.raises(TypeError, match="CallableConstructor.__init__"):
+        derive_hparam_specs(odd)
+
+
+def test_a_base_constructor_called_by_a_bare_name_is_reported():
+    """A name bound to a base constructor outside the class hides which keywords it binds."""
+
+    class Base(_StopBase):
+        def __init__(self, a: int = 1, b: int = 2, **kwargs: Any) -> None:
+            super().__init__()
+
+    __init__ = Base.__init__
+
+    class CallsTheBaseByName(Base):
+        def __init__(self, own: int = 0, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            __init__(self, a=5, **kwargs)
+
+    with pytest.raises(TypeError, match="multiple values"):
+        CallsTheBaseByName(a=1)
+    derived = derive_hparam_specs(CallsTheBaseByName)
+    assert list(derived.specs) == ["own"]
+    assert set(derived.not_described) == {"a", "b"}
+
+
+class _RequiresDepth(_StopBase):
+    def __init__(self, depth: int, **kwargs: Any) -> None:
+        super().__init__()
+
+
+class _DefaultsDepth(_StopBase):
+    def __init__(self, depth: int = 3, **kwargs: Any) -> None:
+        super().__init__()
+
+
+@pytest.mark.parametrize(
+    ("base", "reported"), [(_RequiresDepth, True), (_DefaultsDepth, False)]
+)
+def test_exclude_hides_a_base_parameter_behind_an_unread_call_only_when_it_has_a_default(
+    base, reported
+):
+    """A required parameter nobody can pass stays reported, even when a class excludes it."""
+
+    class PassesOnUnread(base):
+        def __init__(self, **kwargs: Any) -> None:
+            forwarded = kwargs
+            super().__init__(**forwarded)
+
+    class ExcludesDepth(PassesOnUnread):
+        HPARAM_EXCLUDE = ("depth",)
+
+        def __init__(self, own: int = 0, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+
+    derived = derive_hparam_specs(ExcludesDepth)
+    assert list(derived.specs) == ["own"]
+    assert derived.not_described == (("depth",) if reported else ())
 
 
 def test_two_argument_super_on_the_own_class_is_a_plain_super_call():
