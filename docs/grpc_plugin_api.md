@@ -91,6 +91,17 @@ LocalPluginSource(
 )
 ```
 
+#### A package-source manifest is refused
+
+A third manifest source, `PackagePluginSource` (cuvis-ai-schemas 0.15.0), names a package on a
+package index (`package_name`, a pinned `version`, an `index` name) instead of a git repo or a
+local path. This core has no step that installs a plugin from a package index yet, so `LoadPlugin`
+refuses such a manifest with one plain message naming the plugin, the package and the index, before
+it checks the server's plugins directory; the orchestrator's own source resolution refuses it the
+same way if a package-source manifest ever reaches it by another path. A git or local manifest is
+unaffected. `ListLoadedPlugins` and `GetPluginInfo` report a registered plugin's `PluginInfo.type`
+as `"git"`, `"local"` or `"package"`.
+
 **`capabilities` entries** are `PluginCapabilityEntry` objects, not bare strings. `class_name` (an
 FQCN) is required; the rest are optional palette metadata:
 
@@ -103,8 +114,17 @@ FQCN) is required; the rest are optional palette metadata:
     "input_specs":  {"data":   {"dtype": "float32", "shape": [-1, -1, -1, -1]}},
     "output_specs": {"scores": {"dtype": "float32", "shape": [-1, -1, -1, 1]}},
     "doc_summary": "One-line description for the palette.",
+    "hparams": {
+        "threshold": {"type": "float", "default": 0.5, "min": 0.0, "max": 1.0},
+    },
 }
 ```
+
+`hparams` is one `HparamSpec` per constructor parameter the manifest declares; see
+[Declaring a node's parameters](plugins.md#declaring-a-nodes-parameters-hparams) in the plugin
+system docs for the field reference and how `scripts/emit_metadata.py` derives it. The empty
+mapping `{}` is itself a declaration ("this node takes no parameters"); leaving the key out
+entirely means no specs are published for the node.
 
 ## RPCs
 
@@ -181,8 +201,8 @@ message ListLoadedPluginsResponse { repeated PluginInfo plugins = 1; }
 
 message PluginInfo {
   string name = 1;
-  string type = 2;               // "git" or "local"
-  string source = 3;             // repo URL or filesystem path
+  string type = 2;               // "git", "local" or "package"
+  string source = 3;             // repo URL, filesystem path, or index name (package plugins)
   string tag = 4;                    // Git tag (git plugins only)
   repeated string capabilities = 5;  // fully-qualified class names
 }
@@ -229,6 +249,10 @@ message NodeInfo {
   bytes        icon_svg = 7;                // SVG payload (empty when none)
   NodeCategory category = 8;
   repeated NodeTag tags = 9;
+  string doc_summary = 10;                  // first paragraph of the class's docstring
+  repeated HparamSpec hparams = 11;         // one entry per constructor parameter
+  NodeAvailability availability = 12;       // left UNSPECIFIED by this release (see note below)
+  bool hparams_declared = 13;               // see "Reading hparams" below
 }
 
 message PortSpec {
@@ -239,7 +263,25 @@ message PortSpec {
   string description = 5;
   bool   variadic = 6;          // inputs only: accepts fan-in from multiple connections
 }
+
+message HparamSpec {
+  string name = 1;
+  string type = 2;                  // "int", "float", "bool", "str", "enum" or "json"
+  bool   list = 3;                  // a repeated value of `type`
+  string default_json = 4;          // JSON-encoded default; empty when there is none
+  bool   required = 5;
+  bool   nullable = 6;
+  optional double min = 7;          // numeric types only
+  optional double max = 8;
+  repeated string choices_json = 9; // JSON-encoded choices, "enum" only
+  string description = 10;
+}
 ```
+
+`NodeAvailability` (whether this host can install the node's plugin, relevant only to a package-source
+plugin) is declared on the wire but left `UNSPECIFIED` by every node this release answers, since this
+core has no install path for a package source yet (see
+[A package-source manifest is refused](#a-package-source-manifest-is-refused) above).
 
 ```python
 resp = client.ListAvailableNodes(
@@ -247,8 +289,34 @@ resp = client.ListAvailableNodes(
 )
 for node in resp.nodes:
     where = "builtin" if node.source == "builtin" else f"plugin: {node.plugin_name}"
-    print(f"  • {node.class_name} ({where})")
+    print(f"  • {node.class_name} ({where}): {node.doc_summary}")
+    if node.hparams_declared:
+        for hp in node.hparams:
+            print(f"      {hp.name}: {hp.type}")
+    else:
+        print("      (no hparam specs published for this node)")
 ```
+
+#### Reading `hparams` and `hparams_declared`
+
+`hparams_declared` is what tells "this node takes no parameters" apart from "no specs are
+published for it" (`hparams` itself is empty in both cases, so a client must read the flag before
+deciding whether to show a bare node or an unconfigurable one). It is `true` when:
+
+- the node is builtin, and `cuvis_ai_core.utils.hparam_specs.derive_hparam_specs` described every
+  parameter of its constructor (the derivation is cached per class; a class whose derivation
+  fails, or leaves a parameter undescribed, is logged, still listed in the palette, and answered
+  with `hparams_declared=false` and no specs); or
+- the node is a plugin's, and its manifest's capability entry carries an `hparams` mapping,
+  including an empty one (`hparams: {}`): a manifest written before this release, with no
+  `hparams` key at all, answers `hparams_declared=false`.
+
+Each `HparamSpec.default_json` and `choices_json` entry is standard JSON, so the original type
+survives the round trip (a default written as `1.0` stays `1.0` and one written as `1` stays `1`,
+whatever the parameter's `type` is; a string choice stays quoted): `json.loads(hp.default_json)`
+recovers the Python value. An empty `default_json` means there is no value to decode: read it
+together with `required`. With `required=true` the parameter has no default; with
+`required=false` its default is `None` (the parameter is then `nullable`).
 
 ---
 
@@ -330,6 +398,7 @@ field (with an empty `registered_plugin`):
 | Empty `capabilities` | a plugin must declare at least one capability |
 | Missing / non-identifier `name` | every manifest needs an explicit `name` (a valid identifier) |
 | Relative local `path` | a local plugin's `path` must be absolute over gRPC |
+| Package-source manifest | `this core cannot install a plugin from a package index yet (package '...' on index '...')` |
 
 **Install/import failures happen later, at `LoadPipeline`** — when the declaring pipeline triggers
 materialisation. Examples: clone failure, dependency resolution failure, `ModuleNotFoundError`

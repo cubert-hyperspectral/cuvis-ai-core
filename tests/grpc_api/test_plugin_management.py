@@ -598,3 +598,66 @@ class PluginNode(Node):
             )
         finally:
             sys.path.remove(str(tmp_path))
+
+    def test_list_available_nodes_surfaces_plugin_hparams(
+        self, grpc_stub, tmp_path, create_plugin_pyproject
+    ):
+        """A plugin manifest's declared ``hparams`` reach ListAvailableNodes
+        without the plugin module ever being imported server-side."""
+        session_resp = grpc_stub.CreateSession(cuvis_ai_pb2.CreateSessionRequest())
+        session_id = session_resp.session_id
+
+        plugin_dir = tmp_path / "hparam_plugin"
+        plugin_dir.mkdir()
+        (plugin_dir / "__init__.py").write_text("")
+        create_plugin_pyproject(plugin_dir)
+
+        config_bytes = _manifest_config_bytes(
+            {
+                "name": "hparam_plugin",
+                "path": str(plugin_dir),
+                "capabilities": [
+                    {
+                        "class_name": "hparam_plugin.nodes.ParamNode",
+                        "doc_summary": "A node with a declared threshold.",
+                        "hparams": {
+                            "threshold": {
+                                "type": "float",
+                                "default": 0.5,
+                                "min": 0.0,
+                                "max": 1.0,
+                            }
+                        },
+                    }
+                ],
+            }
+        )
+
+        try:
+            grpc_stub.LoadPlugin(
+                cuvis_ai_pb2.LoadPluginRequest(
+                    session_id=session_id,
+                    manifest=cuvis_ai_pb2.PluginManifest(config_bytes=config_bytes),
+                )
+            )
+
+            nodes_resp = grpc_stub.ListAvailableNodes(
+                cuvis_ai_pb2.ListAvailableNodesRequest(session_id=session_id)
+            )
+            plugin_node = next(
+                n for n in nodes_resp.nodes if n.class_name == "ParamNode"
+            )
+            assert plugin_node.doc_summary == "A node with a declared threshold."
+            assert plugin_node.hparams_declared is True
+
+            import json
+
+            by_name = {h.name: h for h in plugin_node.hparams}
+            assert by_name["threshold"].type == "float"
+            assert json.loads(by_name["threshold"].default_json) == 0.5
+            assert by_name["threshold"].min == 0.0
+            assert by_name["threshold"].max == 1.0
+        finally:
+            grpc_stub.CloseSession(
+                cuvis_ai_pb2.CloseSessionRequest(session_id=session_id)
+            )

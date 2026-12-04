@@ -101,6 +101,15 @@ def test_node_tag_proto_enum_exposed_for_each_namespace():
         assert hasattr(cuvis_ai_pb2, name), name
 
 
+def test_node_info_carries_hparam_fields_by_number():
+    """NodeInfo fields 10-13: doc_summary, hparams, availability, hparams_declared."""
+    by_number = {f.number: f.name for f in cuvis_ai_pb2.NodeInfo.DESCRIPTOR.fields}
+    assert by_number[10] == "doc_summary"
+    assert by_number[11] == "hparams"
+    assert by_number[12] == "availability"
+    assert by_number[13] == "hparams_declared"
+
+
 def test_proto_conversions_module_importable():
     """`cuvis-ai-schemas[proto]` extra exposes hand-written proto-int helpers."""
     from cuvis_ai_schemas.grpc.conversions import (

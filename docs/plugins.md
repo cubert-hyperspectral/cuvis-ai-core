@@ -32,9 +32,133 @@ capabilities:
 
 Each `capabilities` entry is a `PluginCapabilityEntry`: `class_name` (an FQCN) is required; the rest
 is optional palette metadata (`category`, `tags`, `icon_svg`, `input_specs`, `output_specs`,
-`doc_summary`). A `kind: data_module` entry instead registers a data module (it carries
+`doc_summary`, `hparams`). A `kind: data_module` entry instead registers a data module (it carries
 `data_module_name` + pip `extras` and never appears in the node palette). A manifest may also
 carry its own top-level `extras` (see [Optional heavy dependencies](#optional-heavy-dependencies)).
+
+### Declaring a node's parameters (`hparams`)
+
+A capability entry's `hparams` mapping describes the node's constructor: one `HparamSpec` per
+parameter, keyed by name.
+
+```yaml
+capabilities:
+  - class_name: cuvis_ai_adaclip.node.AdaCLIPDetector
+    hparams:
+      threshold:
+        type: float
+        default: 0.5
+        min: 0.0
+        max: 1.0
+        description: Anomaly score cutoff.
+      device:
+        type: str
+        default: cuda
+        description: Torch device string.
+```
+
+An `HparamSpec` carries `type` (`int`, `float`, `bool`, `str`, `enum` or `json`), `list` (a
+repeated value of that type), `default`, `required`, `nullable`, `min`/`max` (numeric types),
+`choices` (`enum` only: strings or numbers) and `description`. The empty mapping `hparams: {}` is
+itself a declaration ("this node takes no parameters"), distinct from leaving `hparams` out
+entirely, which means no specs have been published for the node at all. A manifest whose source
+names a package index (`PackagePluginSource`) must declare `hparams` on every node entry, even as
+`{}`; a git or local manifest may still omit it.
+
+`scripts/emit_metadata.py` derives this mapping from the node's own constructor: parameter types
+from the signature's annotations (`int`, `float`, `bool`, `str`, `Path`, an `Enum`, a
+`Literal[...]` of strings or numbers, a list/sequence/tuple of one of those, or `Any`/anything
+else as `json`), defaults converted to JSON-safe values (an enum member to its value, a `Path` to
+text with forward slashes on every platform, a tuple to a list), and a description taken from the
+class's or the `__init__` method's own
+docstring (a numpy-style `Parameters` section, `Attributes` where there is none, or a Google-style
+`Args:` section): the first paragraph of the parameter's entry, on one line. A parameter whose annotation admits `None` (`X | None`, `Any`, a union with a
+member that does) is `nullable`. A parameter whose annotation and default contradict each other
+(`threshold: int = 0.5`) is published as `json`: neither the annotated type nor a guessed one would
+be true. A
+node has to accept its own defaults in that JSON form, since it is the form a pipeline YAML carries:
+a constructor that needs the enum member, the `Path` or the tuple itself converts the value it is
+given. A parameter whose type cannot be turned into any of the above, not even `json`, is printed
+as "not described" when the tool runs, and so is a positional-only parameter, which a pipeline
+cannot set by name. A node with such a parameter gets no `hparams` at all: a mapping that left
+it out would read as the node's whole set. List the parameter in `HPARAM_EXCLUDE` when it is not
+meant to be set; see [Keeping the catalog accurate](#keeping-the-catalog-accurate).
+
+A node class narrows what gets derived with two class attributes:
+
+```python
+class MyNode(Node):
+    HPARAM_EXCLUDE = {"internal_flag"}          # never offered as an hparam, even if inherited
+    HPARAM_SPECS = {
+        "backend": {"choices": ["cuvis", "onnx"]},   # promotes a str/int/float parameter to enum
+        "threshold": {"min": 0.0, "max": 1.0, "description": "Anomaly score cutoff."},
+    }
+```
+
+`HPARAM_EXCLUDE` is a set of parameter names (the class's own or an inherited one) to leave out of
+`hparams` entirely. `HPARAM_SPECS` refines the derived spec of a parameter the constructor already
+offers: `description`, `min`, `max` and `choices` override the derived value; `choices` on a
+`str`/`int`/`float` parameter promotes it to `enum`. Both are read when deriving specs for a
+builtin node (the gRPC catalog) and for a plugin node (`emit_metadata.py`). A name in either
+attribute that no constructor of the class's chain takes is an error, so a misspelt name does not
+pass unnoticed. So is an `HPARAM_SPECS` entry that does not fit its parameter (a `min` above the
+parameter's default, `choices` that leave the default out, or a choice the parameter does not
+take, such as a string for an `int`) and a declaration of another shape:
+`HPARAM_SPECS` is a mapping from a parameter name to a mapping of those four fields, and
+`HPARAM_EXCLUDE` a set, list or tuple of names. `HPARAM_EXCLUDE` cannot name a parameter without a
+default: a node is built from keywords, so a required parameter has to stay on offer (one that a
+subclass supplies in its base call is not on offer in the first place). An `HPARAM_SPECS` entry for
+a parameter that is excluded, or that a class in front of it binds in its base call, has no effect.
+
+A parameter of a base class is offered only when a caller can set it. The derivation reads that
+from the `super().__init__(...)` calls of each constructor in front of it (also written
+`super(MyNode, self).__init__(...)`), with keyword arguments and `**kwargs`. The constructor's own
+`*args` may be passed on as well; they are empty, since a node is built from keywords.
+
+- Offered: every such call passes `**kwargs` on and leaves the parameter unbound. This is the usual
+  `super().__init__(..., **kwargs)`.
+- Left out: every such call binds the parameter itself, by keyword or in a mapping literal written
+  out flat in the call (`**{"a": 1}`; passing it a second time would fail), or keeps `**kwargs` to
+  itself.
+- Reported: everything else. The derivation never guesses, so such a parameter is not offered and
+  is printed as "not described", and `--strict` fails on it. That covers:
+    - every other way to reach a base constructor: `Base.__init__(self, ...)`, `super` anchored on
+      another class, a positional argument, a constructor kept under another name or named in a
+      string such as `getattr(super(), "__init__")`, and any mention of an `__init__` inside a
+      function or class defined in the constructor (its default values included);
+    - a mapping unpacked into the call that is no flat literal: a name, a call such as
+      `dict(a=1)`, or a mapping with another one spread inside, where the order decides which key
+      wins;
+    - a constructor in which `super`, the receiver or the constructor's own `*args` do not mean
+      what they say: it binds one of them anew (an assignment, a `match` capture, an import, a
+      `nonlocal` in a function inside it), it takes a parameter named `super`, or its module or
+      an enclosing function defines a `super` of its own;
+    - a constructor borrowed from another class (`__init__ = Base.__init__`): its `super()`
+      starts behind the class it was written in;
+    - a base parameter that has the name of a receiver in front of it (`self`): the keyword is
+      taken for that receiver and never arrives;
+    - two calls that disagree (one in each branch of an `if`), a constructor without a base call,
+      and a constructor whose source cannot be read.
+
+Four things the text of a constructor does not show, and the derivation therefore neither derives
+nor reports:
+
+- A change to `**kwargs` before they are passed on (`kwargs.pop(...)`, a new value for the name, a
+  helper that edits them).
+  A parameter removed that way is still offered; list it in `HPARAM_EXCLUDE`.
+- A base constructor reached without the name `__init__` in the constructor's own text: from a
+  helper function, or through a variable set outside the constructor. What such a call binds is
+  still offered; list it in `HPARAM_EXCLUDE`.
+- A parameter that is not in the signature: one taken out of `**kwargs` by hand, or one behind a
+  decorator that does not keep the signature (`functools.wraps` keeps it). It is not offered; put
+  it in the signature.
+- A `__new__` or a metaclass that takes or changes the arguments. The derivation reads `__init__`
+  only.
+
+`HPARAM_EXCLUDE` also silences a report for a parameter that is not meant to be set. With that the
+class vouches that its constructor supplies the parameter itself; the derivation cannot check it. A
+constructor that is no plain method (a static or class method, or something without a signature
+such as a `functools.partialmethod`) cannot be read at all: the derivation fails for that class.
 
 The `capabilities` list **is** the plugin's node catalog: the server enumerates it for the node
 palette without importing any plugin code.
@@ -222,16 +346,31 @@ an interpreter upgrade removes the uv store a composed venv borrows from).
 
 ## Keeping the catalog accurate
 
-A node entry's palette metadata (category, tags, icon, port specs) is regenerated from the live node
-classes by `scripts/emit_metadata.py`:
+A node entry's palette metadata (category, tags, icon, port specs, doc summary, `hparams`) is
+regenerated from the live node classes by `scripts/emit_metadata.py`:
 
 ```bash
 uv run python -m scripts.emit_metadata --manifest configs/plugins/adaclip.yaml
 uv run python -m scripts.emit_metadata --manifest configs/plugins/adaclip.yaml --check   # CI drift guard
+uv run python -m scripts.emit_metadata --manifest configs/plugins/adaclip.yaml --check --strict
 ```
 
-`--check` exits non-zero when the committed metadata has drifted from the live specs. `data_module`
-entries carry no palette metadata and are left untouched.
+`--check` exits non-zero when the committed metadata, `hparams` included, has drifted from the live
+specs. It reads the committed manifest the way the runtime does (PyYAML, YAML 1.1), and the tool
+writes text such a reader would take for a boolean or a number (`off`, `no`, `1:20`) in quotes.
+By default a node class that cannot be imported or derived is skipped with a warning, and a node
+with a parameter that cannot be described as an `HparamSpec` is written without `hparams` (it
+then reads as "no specs published"), in both write and `--check` mode. `--strict` turns either
+into a hard failure instead, naming the class and, for
+an undescribable parameter, the parameter too: use it in release CI once every plugin's node
+classes are expected to fully introspect. A manifest whose node classes all fail to import is
+refused in either mode, since nothing would be left to write or to compare. So is a class whose
+`HPARAM_SPECS` or `HPARAM_EXCLUDE` is wrong (a name its constructors do not take, an entry that
+does not fit its parameter): that is a mistake in the class, not a missing dependency. The tool
+also never writes a manifest its own loader would refuse: a package-source manifest, which has
+to declare `hparams` for every node, fails the run and stays as it was when one of its nodes
+cannot be described in full. `data_module` entries
+carry no palette metadata and are left untouched.
 
 ## See also
 
