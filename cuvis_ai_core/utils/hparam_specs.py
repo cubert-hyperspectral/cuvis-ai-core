@@ -1211,6 +1211,27 @@ def derive_hparam_specs(node_class: type) -> DerivedHparams:
     return DerivedHparams(specs=specs, not_described=tuple(not_described))
 
 
+_CHOICE_TYPES: dict[str, tuple[type, ...]] = {
+    "str": (str,),
+    "int": (int,),
+    "float": (int, float),
+}
+
+
+def _takes_choice(spec: HparamSpec, choice: Any) -> bool:
+    """Whether the parameter behind ``spec`` takes ``choice`` as a value.
+
+    A client passes the choice it picked to the constructor as it is, so a
+    declared choice has to be a value of the parameter's own type, and for a
+    parameter that is an enum already, one of its own choices.
+    """
+    if spec.type == "enum":
+        return any(
+            type(choice) is type(own) and choice == own for own in spec.choices or ()
+        )
+    return isinstance(choice, _CHOICE_TYPES[spec.type]) and not isinstance(choice, bool)
+
+
 def _apply_override(
     spec: HparamSpec, override: dict[str, Any], name: str, klass: type
 ) -> HparamSpec:
@@ -1218,10 +1239,12 @@ def _apply_override(
 
     Raises :class:`HparamDeclarationError` when the entry cannot hold: a
     ``choices`` override on a type that can never take choices (``bool``,
-    ``json``), or a combination of bounds, choices and default the schema
-    refuses (an inverted range, a default outside the narrowed bounds, a
-    default that is none of the choices). Both are mistakes in the
-    declaration, not parameters this module cannot describe.
+    ``json``), a choice the parameter itself does not take (a string for an
+    ``int``, a value outside a ``Literal``), or a combination of bounds,
+    choices and default the schema refuses (an inverted range, a default
+    outside the narrowed bounds, a default that is none of the choices). All
+    are mistakes in the declaration, not parameters this module cannot
+    describe.
     """
     data = spec.model_dump(by_alias=True)
     if "description" in override:
@@ -1232,9 +1255,14 @@ def _apply_override(
         data["max"] = override["max"]
     if "choices" in override:
         choices = override["choices"]
-        if spec.type == "enum":
-            data["choices"] = choices
-        elif spec.type in ("str", "int", "float"):
+        if spec.type in ("enum", *_CHOICE_TYPES):
+            if isinstance(choices, (list, tuple)):
+                for choice in choices:
+                    if not _takes_choice(spec, choice):
+                        raise HparamDeclarationError(
+                            f"{klass.__name__}.HPARAM_SPECS[{name!r}] offers the choice "
+                            f"{choice!r}, which the parameter does not take."
+                        )
             data["type"] = "enum"
             data["choices"] = choices
         else:

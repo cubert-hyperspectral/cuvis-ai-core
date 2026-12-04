@@ -1144,6 +1144,56 @@ def test_hparam_specs_choices_that_leave_out_the_default_raise():
         derive_hparam_specs(OverrideRefusedByChoiceMismatch)
 
 
+def _with_choices(annotation: Any, default: Any, choices: list) -> type:
+    """A node class whose one parameter ``value`` declares ``choices``."""
+
+    def __init__(self, value=default, **kwargs: Any) -> None:
+        _StopBase.__init__(self, **kwargs)
+
+    __init__.__annotations__ = {"value": annotation, "kwargs": Any, "return": None}
+    namespace = {"__init__": __init__, "HPARAM_SPECS": {"value": {"choices": choices}}}
+    return type("DeclaresChoices", (_StopBase,), namespace)
+
+
+@pytest.mark.parametrize(
+    ("annotation", "default", "choices"),
+    [
+        (int, 1, [1, "two"]),
+        (int, 1, [1, 2.5]),
+        (int, 1, [1, True]),
+        (float, 0.5, [0.5, "high"]),
+        (str, "a", ["a", 2]),
+        (list[int], [1], [1, "two"]),
+        (Literal["a", "b"], "a", ["a", "c"]),
+    ],
+)
+def test_hparam_specs_choice_the_parameter_cannot_take_raises(
+    annotation: Any, default: Any, choices: list
+) -> None:
+    """A client that picks an offered choice passes it to the constructor as it is."""
+    with pytest.raises(HparamDeclarationError, match="HPARAM_SPECS.*'value'"):
+        derive_hparam_specs(_with_choices(annotation, default, choices))
+
+
+@pytest.mark.parametrize(
+    ("annotation", "default", "choices"),
+    [
+        (int, 1, [1, 2]),
+        (float, 0.5, [0.5, 2]),
+        (str, "a", ["a", "b"]),
+        (list[int], [1], [1, 2]),
+        (Literal["a", "b", "c"], "a", ["a", "c"]),
+    ],
+)
+def test_hparam_specs_choices_of_the_parameters_type_are_kept(
+    annotation: Any, default: Any, choices: list
+) -> None:
+    spec = derive_hparam_specs(_with_choices(annotation, default, choices)).specs[
+        "value"
+    ]
+    assert (spec.type, spec.choices) == ("enum", choices)
+
+
 # ---------------------------------------------------------------------------
 # Constructor chains: a spec must name only what a caller can pass
 # ---------------------------------------------------------------------------

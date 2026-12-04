@@ -102,7 +102,8 @@ offers: `description`, `min`, `max` and `choices` override the derived value; `c
 builtin node (the gRPC catalog) and for a plugin node (`emit_metadata.py`). A name in either
 attribute that no constructor of the class's chain takes is an error, so a misspelt name does not
 pass unnoticed. So is an `HPARAM_SPECS` entry that does not fit its parameter (a `min` above the
-parameter's default, or `choices` that leave the default out) and a declaration of another shape:
+parameter's default, `choices` that leave the default out, or a choice the parameter does not
+take, such as a string for an `int`) and a declaration of another shape:
 `HPARAM_SPECS` is a mapping from a parameter name to a mapping of those four fields, and
 `HPARAM_EXCLUDE` a set, list or tuple of names. `HPARAM_EXCLUDE` cannot name a parameter without a
 default: a node is built from keywords, so a required parameter has to stay on offer (one that a
