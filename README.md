@@ -40,6 +40,8 @@ Cuvis.AI bridges the gap between hyperspectral hardware and real world applicati
 
 This separation allows the core framework to evolve independently while the catalog of domain-specific nodes grows through a plugin architecture.
 
+The words the framework uses are defined in the [Cuvis.AI glossary](https://github.com/cubert-hyperspectral/cuvis-ai/blob/main/GLOSSARY.md).
+
 - **Website:** https://www.cubert-hyperspectral.com/
 - **Support:** http://support.cubert-hyperspectral.com/
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.20.7 - 2026-12-04
+
+- `README.md` and `CLAUDE.md` point to the Cuvis.AI glossary in cuvis-ai (`GLOSSARY.md`), which defines the framework's terms once. No code change.
+
 ## 0.20.6 - 2026-12-03
 
 - Weight averaging of the trained weights as a training option: `CallbacksConfig.ema_weight_averaging` (cuvis-ai-schemas) adds `EMAWeightAveragingCallback` (`cuvis_ai_core.training.weight_averaging`) to the run's callbacks, ahead of the post-fit step. It averages every trainable parameter and floating-point buffer once per optimizer step, following Lightning's own `EMAWeightAveraging` cadence (`update_every_n_steps`, `update_starting_at_step`, both on the zero-based step index; a batch that only accumulates gradients does not count) and, with `update_starting_at_epoch`, once more at the end of every eligible training epoch, with `average = average * d + live * (1 - d)` and `d = decay * (1 - exp(-n / tau))` (constant `decay` for `decay_warmup_tau` 0); the first update copies the weights. This is `torch.optim.swa_utils.AveragedModel` with `use_buffers=True` and the decay rule of RF-DETR's and Ultralytics' model EMA. The epoch-end update is deferred to the next epoch's start (or to the end of training for the last epoch), with the pending mark saved in the checkpoint, so a checkpoint written at validation end holds the average that was actually validated.
