@@ -1256,13 +1256,17 @@ def _apply_override(
     if "choices" in override:
         choices = override["choices"]
         if spec.type in ("enum", *_CHOICE_TYPES):
-            if isinstance(choices, (list, tuple)):
-                for choice in choices:
-                    if not _takes_choice(spec, choice):
-                        raise HparamDeclarationError(
-                            f"{klass.__name__}.HPARAM_SPECS[{name!r}] offers the choice "
-                            f"{choice!r}, which the parameter does not take."
-                        )
+            if not isinstance(choices, (list, tuple)):
+                raise HparamDeclarationError(
+                    f"{klass.__name__}.HPARAM_SPECS[{name!r}] gives 'choices' as "
+                    f"{type(choices).__name__}; write a list, whose order is published."
+                )
+            for choice in choices:
+                if not _takes_choice(spec, choice):
+                    raise HparamDeclarationError(
+                        f"{klass.__name__}.HPARAM_SPECS[{name!r}] offers the choice "
+                        f"{choice!r}, which the parameter does not take."
+                    )
             data["type"] = "enum"
             data["choices"] = choices
         else:

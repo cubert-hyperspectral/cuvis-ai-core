@@ -1165,6 +1165,11 @@ def _with_choices(annotation: Any, default: Any, choices: list) -> type:
         (str, "a", ["a", 2]),
         (list[int], [1], [1, "two"]),
         (Literal["a", "b"], "a", ["a", "c"]),
+        # `str | <Enum>` is read as that enum, so a string outside it is no choice either
+        (str | Color, "red", ["red", "blue"]),
+        # a set has no order to publish, and it must not slip past the check of its items
+        (int, 1, {1, "two"}),
+        (str, "a", {"a", "b"}),
     ],
 )
 def test_hparam_specs_choice_the_parameter_cannot_take_raises(
