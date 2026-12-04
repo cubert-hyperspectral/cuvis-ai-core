@@ -1210,13 +1210,15 @@ def derive_hparam_specs(node_class: type) -> DerivedHparams:
             specs[name] = spec
 
     # A name the source of a base constructor call leaves open is reported like
-    # one nothing can describe, unless a nearer class offers it. HPARAM_EXCLUDE
-    # silences the report only for a parameter with a default: a required one
-    # that nobody can pass would make every node built from the specs fail.
+    # one nothing can describe, unless a nearer class declares it: that
+    # declaration is the one a caller reaches, offered or excluded (an excluded
+    # one has a default, or the loop above raised). HPARAM_EXCLUDE silences the
+    # report only for a parameter with a default: a required one that nobody can
+    # pass would make every node built from the specs fail.
     not_described.extend(
         name
         for name, param in unsure.items()
-        if name not in offered
+        if name not in reached
         and (name not in excluded or param.default is inspect.Parameter.empty)
     )
 

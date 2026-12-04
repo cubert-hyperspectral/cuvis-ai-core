@@ -3,7 +3,7 @@
 ## 0.21.1 - 2026-12-04
 
 - `ListAvailableNodes` lists a built-in node whose docstring cannot be read (a `__doc__` that raises) with an empty `doc_summary`. The error made the whole answer fail with INTERNAL.
-- `derive_hparam_specs` reports a required base parameter that an unreadable `super().__init__` call may or may not pass on, also when a class lists it in `HPARAM_EXCLUDE`: a node built from the specs could never pass it. `HPARAM_EXCLUDE` still silences such a report for a parameter with a default.
+- `derive_hparam_specs` reports a required base parameter that an unreadable `super().__init__` call may or may not pass on, also when a class lists it in `HPARAM_EXCLUDE`: a node built from the specs could never pass it. `HPARAM_EXCLUDE` still silences such a report for a parameter with a default, and a nearer class that declares the name answers for it: a subclass that gives `depth` a default and excludes it publishes no report for the required `depth` of its base.
 - A constructor that calls a base constructor through a variable named `__init__` (`__init__ = Base.__init__` outside the class) is reported like the other base calls the derivation cannot read: every parameter behind the class is left out and named. Before, a keyword that call binds was offered and building the node from the specs failed with "multiple values".
 - A constructor that is a callable object or a `functools.partial` fails the derivation with `TypeError`, as a static or class method does. Such a constructor gets no receiver, so reading it like a method dropped its first parameter.
 - No class of cuvis-ai or of its plugins uses any of these forms; their specs do not change.

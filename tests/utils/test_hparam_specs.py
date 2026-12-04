@@ -1483,6 +1483,22 @@ def test_exclude_hides_a_base_parameter_behind_an_unread_call_only_when_it_has_a
     assert derived.not_described == (("depth",) if reported else ())
 
 
+def test_an_excluded_default_of_a_nearer_class_answers_for_the_required_base_parameter():
+    """The nearer declaration is the one a caller reaches: with its default, nothing is open."""
+
+    class DefaultsAndExcludesDepth(_RequiresDepth):
+        HPARAM_EXCLUDE = ("depth",)
+
+        def __init__(self, depth: int = 3, own: int = 0, **kwargs: Any) -> None:
+            forwarded = {"depth": depth, **kwargs}
+            super().__init__(**forwarded)
+
+    DefaultsAndExcludesDepth()
+    derived = derive_hparam_specs(DefaultsAndExcludesDepth)
+    assert list(derived.specs) == ["own"]
+    assert derived.not_described == ()
+
+
 def test_two_argument_super_on_the_own_class_is_a_plain_super_call():
     class OwnAnchor(ThreeNames):
         def __init__(self, own: int = 0, **kwargs: Any) -> None:

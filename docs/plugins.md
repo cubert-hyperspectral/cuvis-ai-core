@@ -159,8 +159,10 @@ nor reports:
 `HPARAM_EXCLUDE` also silences a report for a parameter that is not meant to be set, as long as
 that parameter has a default. With that the class vouches that its constructor supplies the
 parameter itself; the derivation cannot check it. A required parameter stays reported even when
-it is excluded: a node built from the specs could never pass it. A constructor that is no plain
-method (a static or class method, a callable object, a `functools.partial`, or something without a
+it is excluded: a node built from the specs could never pass it. When a nearer class declares the
+same name, its declaration is the one a caller reaches and the one that counts: a subclass that
+gives a required base parameter a default and excludes it gets no report. A constructor that is
+no plain method (a static or class method, a callable object, a `functools.partial`, or something without a
 signature such as a `functools.partialmethod`) cannot be read at all: the derivation fails for that
 class.
 
