@@ -11,6 +11,10 @@ orchestrator that never imports plugin modules — each run composes its own ven
 + CLIs) → plugins. `cuvis-ai-agentic-skills` = Claude Code plugin; `dev-docs` = internal
 ticket docs. This package depends on `cuvis-ai-schemas`.
 
+Terms: the framework's words are defined once in cuvis-ai's
+[GLOSSARY.md](https://github.com/cubert-hyperspectral/cuvis-ai/blob/main/GLOSSARY.md); prose, docs and new
+names use them.
+
 ## Layout
 
 - `cuvis_ai_core/node/` — `Node` base class (`nn.Module` + ABC + Serializable).
