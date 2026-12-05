@@ -202,8 +202,8 @@ experiments/
 .claude/
 .cursor/
 cuvis-ai-core.code-workspace
-.gitnexus
 AGENTS.md
+.codegraph/
 
 # Local copies of pretrained weights; provision them through download-model instead
 pre_trained/
