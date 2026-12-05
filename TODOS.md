@@ -285,8 +285,10 @@
      ours does in `on_exception` (Lightning-AI/pytorch-lightning#22100,
      Lightning-AI/pytorch-lightning#22103), or core keeps a small hook for it. A gRPC session
      keeps the module after a failed run.
-  7. A Lightning release carries the points above and the weight averaging fixes merged in
-     November 2026, and core's version floor moves to it.
+  7. A Lightning release carries the points above and the three weight averaging fixes merged
+     on 26 and 27 November 2026 (Lightning-AI/pytorch-lightning#21732,
+     Lightning-AI/pytorch-lightning#21991, Lightning-AI/pytorch-lightning#22156; 2.6.6 is
+     older), and core's version floor moves to it.
   8. Core: `GradientTrainer.load_best_checkpoint` reads the built-in's checkpoint layout (the
      average in `state_dict`, the live weights under `current_model_state`), the post-fit
      ordering and the `save_weights_only` rule are redone, `build_runtime_callbacks` builds
