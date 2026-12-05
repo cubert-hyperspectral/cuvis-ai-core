@@ -270,14 +270,14 @@
   2. Upstream: a run whose average is never updated keeps its trained weights, in the model
      and in its checkpoints (Lightning-AI/pytorch-lightning#22328, proposed fix in
      Lightning-AI/pytorch-lightning#22329).
-  3. Upstream: the decay warm-up is merged (Lightning-AI/pytorch-lightning#22331, the first
-     option of Lightning-AI/pytorch-lightning#22311), or core keeps a small `WeightAveraging`
+  3. Upstream: the decay warm-up is merged (Lightning-AI/pytorch-lightning#22331, option 2 of
+     Lightning-AI/pytorch-lightning#22311), or core keeps a small `WeightAveraging`
      subclass with its own averaging function.
-  4. Upstream: trainable-only averaging without a copy of the module (the third option of
+  4. Upstream: trainable-only averaging without a copy of the module (option 1 of
      Lightning-AI/pytorch-lightning#22311). This is the hard one: the built-in copies the
      `LightningModule` through `AveragedModel`, and `GradientTrainer` holds the pipeline, the
      datamodule, the monitors and the callbacks, so the copy would take all of them along.
-  5. `evaluate_with: live`: an upstream option with the same meaning (the second option of
+  5. `evaluate_with: live`: an upstream option with the same meaning (option 3 of
      Lightning-AI/pytorch-lightning#22311), or the value is dropped from the schema.
   6. Upstream: the built-in takes the average off the module when a validation raises, as
      ours does in `on_exception` (Lightning-AI/pytorch-lightning#22100,

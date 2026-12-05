@@ -53,10 +53,10 @@ https://github.com/Lightning-AI/pytorch-lightning/issues/22310 (the epoch-end or
 fix proposed in https://github.com/Lightning-AI/pytorch-lightning/pull/22330) and
 https://github.com/Lightning-AI/pytorch-lightning/issues/22311 (the other three; the decay
 warm-up is proposed in https://github.com/Lightning-AI/pytorch-lightning/pull/22331).
-Closing them is necessary and not sufficient: the built-in also copies the whole trainer
-module, leaves the average on the module when a validation raises, and swaps it in for
-validation only. ``TODOS.md`` lists every condition under which core switches to the
-built-in and this module goes.
+Closing them is necessary and not sufficient: the built-in also copies everything the
+trainer module holds (pipeline, datamodule, monitors, callbacks), leaves the average on the
+module when a validation raises, and swaps it in for validation only. ``TODOS.md`` lists
+every condition under which core switches to the built-in and this module goes.
 """
 
 from __future__ import annotations
