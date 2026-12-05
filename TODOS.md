@@ -259,9 +259,11 @@
 - **Cons:** A schemas and a core release once the switch happens, and every trainrun that reads
   `callbacks.ema_weight_averaging` keeps needing a compatible config shape across the swap.
 - **Context:** `cuvis_ai_core/training/weight_averaging.py` (the module docstring carries the
-  same gap list); `pytorch_lightning.callbacks.weight_averaging.EMAWeightAveraging`.
-- **Depends on / blocked by:** all of the following. The five gaps above are necessary and
-  not sufficient.
+  five differences and points here for the conditions);
+  `pytorch_lightning.callbacks.weight_averaging.EMAWeightAveraging`.
+- **Depends on / blocked by:** all of the following. The list is longer than the five
+  differences above: it also holds two more upstream gaps (points 2 and 6), the release
+  (point 7) and the work in core itself (points 8 to 10).
   1. Upstream: a fix for the epoch-end order is merged
      (Lightning-AI/pytorch-lightning#22310; proposed in Lightning-AI/pytorch-lightning#22330,
      a second approach in Lightning-AI/pytorch-lightning#22324).
@@ -277,9 +279,10 @@
      datamodule, the monitors and the callbacks, so the copy would take all of them along.
   5. `evaluate_with: live`: an upstream option with the same meaning (the second option of
      Lightning-AI/pytorch-lightning#22311), or the value is dropped from the schema.
-  6. Upstream: the average is taken off the module when a validation raises
-     (Lightning-AI/pytorch-lightning#22100, Lightning-AI/pytorch-lightning#22103), or core
-     keeps a small hook for it. A gRPC session keeps the module after a failed run.
+  6. Upstream: the built-in takes the average off the module when a validation raises, as
+     ours does in `on_exception` (Lightning-AI/pytorch-lightning#22100,
+     Lightning-AI/pytorch-lightning#22103), or core keeps a small hook for it. A gRPC session
+     keeps the module after a failed run.
   7. A Lightning release carries the points above and the weight averaging fixes merged in
      November 2026, and core's version floor moves to it.
   8. Core: `GradientTrainer.load_best_checkpoint` reads the built-in's checkpoint layout, the
