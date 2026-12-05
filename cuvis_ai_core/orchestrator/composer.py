@@ -2,8 +2,8 @@
 
 Public entry point: :func:`compose_env` takes a plugin set and returns
 the path to a ready ``.venv`` containing exactly that set. Cache hits
-are O(filesystem stat); misses run ``uv lock`` + ``uv sync`` once and
-publish atomically.
+are O(filesystem stat); misses run ``uv lock``, ``uv venv --relocatable``
+and ``uv sync`` once and publish atomically.
 """
 
 from __future__ import annotations
@@ -52,6 +52,7 @@ from cuvis_ai_core.orchestrator.uv_runner import (
     uv_cache_prune,
     uv_lock,
     uv_sync,
+    uv_venv,
 )
 from cuvis_ai_core.orchestrator.venv_paths import venv_python
 
@@ -244,10 +245,10 @@ def _build_or_reuse(
         logger.info(f"Cache hit: {final_dir.name}")
         return venv_dir, False
 
-    # Defense in depth: a published directory without ``.ready``, or one
-    # whose interpreter went away (an uninstall or an interpreter upgrade
-    # removed the uv store it borrows from), is broken: rename it aside and
-    # rebuild.
+    # Defense in depth: a published directory without ``.ready``, one whose
+    # interpreter went away (an uninstall or an interpreter upgrade removed
+    # the uv store it borrows from), or one whose venv is not relocatable is
+    # broken: rename it aside and rebuild.
     if final_dir.exists():
         broken = root / f"{final_dir.name}{_BROKEN_TAG}{int(time.time())}"
         logger.warning(
@@ -272,7 +273,17 @@ def _build_or_reuse(
         logger.info(f"Building cache entry {key.digest} in {build_dir.name}")
         uv_lock(build_dir)
         check_locked_extras(build_dir / _UV_LOCK_NAME, plugins)
+        # Relocatable before the sync fills it: the launchers then find
+        # their python relative to themselves and survive the publish rename.
+        uv_venv(build_dir)
         uv_sync(build_dir)
+        built_defect = _entry_defect(build_dir / ".venv")
+        if built_defect is not None:
+            raise ComposerError(
+                f"The venv uv built in {build_dir.name} {built_defect}. Nothing "
+                "was published; the build folder stays for inspection. CUVIS_UV "
+                "selects the uv binary, which must support `uv venv --relocatable`."
+            )
         (build_dir / _READY_MARKER).write_text("ok", encoding="utf-8")
     except Exception:
         logger.exception(f"Composing {build_dir.name} failed; leaving for sweep.")
@@ -289,8 +300,12 @@ def _entry_defect(venv_dir: Path) -> str | None:
     A composed venv borrows its interpreter from the uv store that built it
     (the ``home`` line of ``pyvenv.cfg``); an uninstall or an interpreter
     upgrade removes that directory while the entry stays published, and a
-    spawn from it dies before reporting an endpoint. Checked on every hit so
-    such an entry is rebuilt instead of handed to the spawner.
+    spawn from it dies before reporting an endpoint. A venv that was not
+    created relocatable (no ``relocatable = true``) names the build folder
+    in every console-script launcher, and the publish rename leaves those
+    launchers pointing at nothing. Checked on every hit so such an entry is
+    rebuilt instead of handed to the spawner, and on every fresh build so it
+    is never published.
     """
     python = venv_python(venv_dir)
     if not python.exists():
@@ -300,16 +315,21 @@ def _entry_defect(venv_dir: Path) -> str | None:
         lines = cfg.read_text(encoding="utf-8").splitlines()
     except OSError as exc:
         return f"has an unreadable pyvenv.cfg ({exc})"
-    home = None
+    settings: dict[str, str] = {}
     for line in lines:
         key, sep, value = line.partition("=")
-        if sep and key.strip() == "home":
-            home = value.strip()
-            break
+        if sep:
+            settings.setdefault(key.strip(), value.strip())
+    home = settings.get("home")
     if not home:
         return "names no interpreter home in pyvenv.cfg"
     if not Path(home).is_dir():
         return f"points at the missing interpreter home {home}"
+    if settings.get("relocatable", "").lower() != "true":
+        return (
+            "is not relocatable (no `relocatable = true` in pyvenv.cfg), so its "
+            "console scripts name the folder it was built in"
+        )
     return None
 
 

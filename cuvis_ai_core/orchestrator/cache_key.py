@@ -47,7 +47,7 @@ from typing import Literal
 # Bump when the composer's logic changes shape (key fields, hashing
 # convention, atomic-publish protocol, etc.) so existing cache entries
 # are naturally invalidated.
-COMPOSER_SCHEMA_VERSION = 5
+COMPOSER_SCHEMA_VERSION = 6
 
 # The directory name is the digest alone, so it is the sole on-disk
 # identity. 16 hex chars (64 bits) makes collisions negligible even on

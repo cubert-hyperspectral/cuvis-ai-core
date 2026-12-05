@@ -67,6 +67,23 @@
   logging the file that could not be removed.
 - **Depends on / blocked by:** nothing.
 
+## The eviction's process scan misses a Linux process started by hand from an entry
+
+- **What:** `leases.ProcessSnapshot.exe_under` decides whether a live process runs from a cache
+  entry by `proc.exe()`. On Linux a venv's `bin/python` is a symlink and `/proc/<pid>/exe` resolves
+  it to the base interpreter, so a process started by hand from an entry (a console script, a
+  `python` run) is not seen. Runtimes the server spawns are protected by their leases; on Windows
+  the venv's `python.exe` is a real file and the scan sees it.
+- **Why:** Once the hot floor (`CUVIS_RUN_CACHE_MIN_IDLE_SECONDS`) has passed, an age, count or
+  schema-stale eviction can rename and delete the venv under such a process.
+- **Pros:** The in-use protection means the same on every OS.
+- **Cons:** `cmdline()` is cheap but can be spoofed and is unreadable for other users' processes;
+  both only ever cause a skip, the way unreadable fields do today.
+- **Context:** `orchestrator/leases.py` (`take_process_snapshot`, `ProcessInfo`, `exe_under`) and
+  `orchestrator/composer.py` (`_entry_protected`). A reasonable rule: also treat a process as
+  running from the entry when `cmdline()[0]`, unresolved, lies under it.
+- **Depends on / blocked by:** nothing.
+
 ## Bound the wait for a session's child lock on the load path
 
 - **What:** `_owning_child` acquires `SessionState.child_lock` without a timeout. A `LoadPipeline`
