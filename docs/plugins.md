@@ -343,9 +343,9 @@ call time:
 | `CUVIS_RUNTIME_HEALTH_TIMEOUT_SECONDS` | 120 | the child's health check once it listens |
 
 One `LoadPipeline` or `RestoreTrainRun` can therefore run for lock + venv + sync + endpoint +
-health (5220 s) before the server gives up; `uv venv` takes a second when the interpreter is
-installed and otherwise downloads it, which `uv sync` did before; a client deadline below that reports a slow but healthy
-compose as a timeout. The run cache is bounded by `CUVIS_RUN_CACHE_MAX_ENTRIES` (10),
+health (5220 s) before the server gives up; a client deadline below that reports a slow but healthy
+compose as a timeout. `uv venv` takes a second when the interpreter is installed and otherwise
+downloads it, as `uv sync` did before. The run cache is bounded by `CUVIS_RUN_CACHE_MAX_ENTRIES` (10),
 `CUVIS_RUN_CACHE_MAX_AGE_DAYS` (30) and the hot floor `CUVIS_RUN_CACHE_MIN_IDLE_SECONDS` (3600).
 The eviction pass that a publish calls for runs on the deleter thread once the child is up, at a
 low I/O priority, so its deletes and the `uv cache prune` behind them do not slow the child's first
