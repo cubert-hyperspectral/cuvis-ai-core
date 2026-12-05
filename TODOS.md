@@ -260,7 +260,33 @@
   `callbacks.ema_weight_averaging` keeps needing a compatible config shape across the swap.
 - **Context:** `cuvis_ai_core/training/weight_averaging.py` (the module docstring carries the
   same gap list); `pytorch_lightning.callbacks.weight_averaging.EMAWeightAveraging`.
-- **Depends on / blocked by:** the upstream Lightning work that closes the gaps above:
-  Lightning-AI/pytorch-lightning#22310 (the epoch-end order) and
-  Lightning-AI/pytorch-lightning#22311 (trainable-only copy, decay warm-up, validating on the
-  live weights), then a Lightning release with the fixes.
+- **Depends on / blocked by:** all of the following. The five gaps above are necessary and
+  not sufficient.
+  1. Upstream: a fix for the epoch-end order is merged
+     (Lightning-AI/pytorch-lightning#22310; proposed in Lightning-AI/pytorch-lightning#22330,
+     a second approach in Lightning-AI/pytorch-lightning#22324).
+  2. Upstream: a run whose average is never updated keeps its trained weights, in the model
+     and in its checkpoints (Lightning-AI/pytorch-lightning#22328, proposed fix in
+     Lightning-AI/pytorch-lightning#22329).
+  3. Upstream: the decay warm-up is merged (Lightning-AI/pytorch-lightning#22331, the first
+     option of Lightning-AI/pytorch-lightning#22311), or core keeps a small `WeightAveraging`
+     subclass with its own averaging function.
+  4. Upstream: trainable-only averaging without a copy of the module (the third option of
+     Lightning-AI/pytorch-lightning#22311). This is the hard one: the built-in copies the
+     `LightningModule` through `AveragedModel`, and `GradientTrainer` holds the pipeline, the
+     datamodule, the monitors and the callbacks, so the copy would take all of them along.
+  5. `evaluate_with: live`: an upstream option with the same meaning (the second option of
+     Lightning-AI/pytorch-lightning#22311), or the value is dropped from the schema.
+  6. Upstream: the average is taken off the module when a validation raises
+     (Lightning-AI/pytorch-lightning#22100, Lightning-AI/pytorch-lightning#22103), or core
+     keeps a small hook for it. A gRPC session keeps the module after a failed run.
+  7. A Lightning release carries the points above and the weight averaging fixes merged in
+     November 2026, and core's version floor moves to it.
+  8. Core: `GradientTrainer.load_best_checkpoint` reads the built-in's checkpoint layout, the
+     post-fit ordering and the `save_weights_only` rule are redone, `build_runtime_callbacks`
+     builds the built-in, and moving the average off the training device after a run goes
+     into a hook of ours.
+  9. Core: checkpoints written by this callback are documented as not carrying their average
+     over to the built-in.
+  10. Core: on a reused trainer, `fit` then `test(ckpt_path="best")` and `fit` then `validate`
+      then `test` score the average. The built-in swaps the average in for validation only.

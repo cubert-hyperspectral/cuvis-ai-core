@@ -49,9 +49,14 @@ defers the epoch-end update as described above, where the built-in applies it in
 ``on_train_epoch_end``, before ``ModelCheckpoint`` saves, so with
 ``update_starting_at_epoch`` set an epoch-end checkpoint of the built-in holds an average
 one update past the one that was validated. The gaps are filed upstream as
-https://github.com/Lightning-AI/pytorch-lightning/issues/22310 (the epoch-end order) and
-https://github.com/Lightning-AI/pytorch-lightning/issues/22311 (the other three). Once the
-built-in closes them, core switches to it and this module goes (tracked in ``TODOS.md``).
+https://github.com/Lightning-AI/pytorch-lightning/issues/22310 (the epoch-end order, with a
+fix proposed in https://github.com/Lightning-AI/pytorch-lightning/pull/22330) and
+https://github.com/Lightning-AI/pytorch-lightning/issues/22311 (the other three; the decay
+warm-up is proposed in https://github.com/Lightning-AI/pytorch-lightning/pull/22331).
+Closing them is necessary and not sufficient: the built-in also copies the whole trainer
+module, leaves the average on the module when a validation raises, and swaps it in for
+validation only. ``TODOS.md`` lists every condition under which core switches to the
+built-in and this module goes.
 """
 
 from __future__ import annotations
