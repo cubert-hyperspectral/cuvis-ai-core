@@ -270,7 +270,8 @@
      (Lightning-AI/pytorch-lightning#22310; proposed in Lightning-AI/pytorch-lightning#22330,
      a second approach in Lightning-AI/pytorch-lightning#22324).
   2. Upstream: a run whose average is never updated keeps its trained weights, in the model
-     and in its checkpoints (Lightning-AI/pytorch-lightning#22328, proposed fix in
+     and in its checkpoints. Today it ends with the initial weights
+     (Lightning-AI/pytorch-lightning#22328, proposed fix in
      Lightning-AI/pytorch-lightning#22329).
   3. Upstream: the decay warm-up is merged (Lightning-AI/pytorch-lightning#22331, option 2 of
      Lightning-AI/pytorch-lightning#22311), or core keeps a small `WeightAveraging`
@@ -283,8 +284,8 @@
      Lightning-AI/pytorch-lightning#22311), or the value is dropped from the schema.
   6. Upstream: the built-in takes the average off the module when a validation raises, as
      ours does in `on_exception` (Lightning-AI/pytorch-lightning#22100,
-     Lightning-AI/pytorch-lightning#22103), or core keeps a small hook for it. A gRPC session
-     keeps the module after a failed run.
+     Lightning-AI/pytorch-lightning#22103), or core keeps a small hook for it. Today the
+     built-in leaves it there, and a gRPC session keeps the module after a failed run.
   7. A Lightning release carries the points above and the three weight averaging fixes merged
      on 26 and 27 November 2026 (Lightning-AI/pytorch-lightning#21732,
      Lightning-AI/pytorch-lightning#21991, Lightning-AI/pytorch-lightning#22156; 2.6.6 is
