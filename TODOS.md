@@ -262,8 +262,10 @@
   five differences and points here for the conditions);
   `pytorch_lightning.callbacks.weight_averaging.EMAWeightAveraging`.
 - **Depends on / blocked by:** all of the following. The list is longer than the five
-  differences above: it also holds two more upstream gaps (points 2 and 6), the release
-  (point 7) and the work in core itself (points 8 to 10).
+  differences above. Four of them have a point of their own (points 1, 3, 4 and 5). The
+  fifth, the checkpoint layout, stays as it is upstream: core learns to read it (point 8).
+  The list also holds two more upstream gaps (points 2 and 6), the release (point 7) and
+  the rest of the work in core (points 8 to 10).
   1. Upstream: a fix for the epoch-end order is merged
      (Lightning-AI/pytorch-lightning#22310; proposed in Lightning-AI/pytorch-lightning#22330,
      a second approach in Lightning-AI/pytorch-lightning#22324).
@@ -285,10 +287,11 @@
      keeps the module after a failed run.
   7. A Lightning release carries the points above and the weight averaging fixes merged in
      November 2026, and core's version floor moves to it.
-  8. Core: `GradientTrainer.load_best_checkpoint` reads the built-in's checkpoint layout, the
-     post-fit ordering and the `save_weights_only` rule are redone, `build_runtime_callbacks`
-     builds the built-in, and moving the average off the training device after a run goes
-     into a hook of ours.
+  8. Core: `GradientTrainer.load_best_checkpoint` reads the built-in's checkpoint layout (the
+     average in `state_dict`, the live weights under `current_model_state`), the post-fit
+     ordering and the `save_weights_only` rule are redone, `build_runtime_callbacks` builds
+     the built-in, and moving the average off the training device after a run goes into a
+     hook of ours.
   9. Core: checkpoints written by this callback are documented as not carrying their average
      over to the built-in.
   10. Core: on a reused trainer, `fit` then `test(ckpt_path="best")` and `fit` then `validate`
