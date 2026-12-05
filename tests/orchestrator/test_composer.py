@@ -59,6 +59,16 @@ def _never_shell_to_real_uv_prune(monkeypatch):
     monkeypatch.setattr(composer_mod, "uv_cache_prune", lambda **kw: None)
 
 
+@pytest.fixture(autouse=True)
+def _never_shell_to_real_uv_venv(monkeypatch):
+    """``uv venv`` is mocked like ``uv lock`` / ``uv sync``: no test reaches uv.
+
+    ``_fake_venv`` (the stand-in for ``uv sync``) writes what the real pair
+    leaves. Tests that check the call order override this stub.
+    """
+    monkeypatch.setattr(composer_mod, "uv_venv", MagicMock())
+
+
 def _simple_plugin() -> dict:
     return {
         "p": GitPluginSource(
@@ -70,16 +80,23 @@ def _simple_plugin() -> dict:
     }
 
 
-def _fake_venv(project_dir: Path, *, home: Path | None = None) -> None:
-    """Leave behind what ``uv sync`` leaves: the interpreter and its pyvenv.cfg."""
+def _fake_venv(
+    project_dir: Path, *, home: Path | None = None, relocatable: bool = True
+) -> None:
+    """Leave behind what ``uv venv --relocatable`` plus ``uv sync`` leave.
+
+    The interpreter and its pyvenv.cfg; ``relocatable=False`` writes the
+    cfg a plain ``uv sync`` leaves (what cuvis-ai-core 0.21.1 published).
+    """
     venv = project_dir / ".venv"
     python = venv_python(venv)
     python.parent.mkdir(parents=True, exist_ok=True)
     python.write_bytes(b"")
     home_dir = Path(sys.executable).parent if home is None else home
-    (venv / "pyvenv.cfg").write_text(
-        f"home = {home_dir}\nversion = 3.11.15\n", encoding="utf-8"
-    )
+    cfg = f"home = {home_dir}\nversion = 3.11.15\n"
+    if relocatable:
+        cfg += "relocatable = true\n"
+    (venv / "pyvenv.cfg").write_text(cfg, encoding="utf-8")
 
 
 def _patch_resolve_and_uv(*, sync_side_effect=None):
@@ -348,24 +365,26 @@ def test_compose_env_two_threads_serialise_on_same_key(tmp_path: Path):
 
     def worker(idx: int):
         try:
-            resolve_patch, lock_patch, sync_patch = _patch_resolve_and_uv()
-            with resolve_patch, lock_patch, sync_patch as sync_mock:
-                sync_mock.side_effect = slow_sync
-                barrier.wait(timeout=5)
-                results[idx] = compose_env(
-                    _simple_plugin(),
-                    core_source=PYPI_CORE,
-                    cache_root=tmp_path,
-                )
+            barrier.wait(timeout=5)
+            results[idx] = compose_env(
+                _simple_plugin(),
+                core_source=PYPI_CORE,
+                cache_root=tmp_path,
+            )
         except Exception as exc:  # pragma: no cover - signals test failure
             errors[idx] = exc
 
-    t1 = threading.Thread(target=worker, args=(1,))
-    t2 = threading.Thread(target=worker, args=(2,))
-    t1.start()
-    t2.start()
-    t1.join(timeout=10)
-    t2.join(timeout=10)
+    # Patch once, here: two threads entering and leaving the same patch()
+    # out of order restore each other's mock, and the mock outlives the test.
+    resolve_patch, lock_patch, sync_patch = _patch_resolve_and_uv()
+    with resolve_patch, lock_patch, sync_patch as sync_mock:
+        sync_mock.side_effect = slow_sync
+        t1 = threading.Thread(target=worker, args=(1,))
+        t2 = threading.Thread(target=worker, args=(2,))
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
 
     assert not errors, errors
     assert results[1] == results[2]
@@ -1231,3 +1250,102 @@ def test_cache_hit_with_unreadable_pyvenv_cfg_rebuilds(tmp_path: Path):
     (first / "pyvenv.cfg").unlink()
     _second, locks = _compose_again(tmp_path)
     assert locks == 1
+
+
+def test_compose_env_creates_relocatable_venv_before_sync(tmp_path: Path, monkeypatch):
+    """The venv exists, relocatable, before ``uv sync`` fills it.
+
+    ``uv sync`` keeps an existing relocatable venv relocatable; a venv it
+    creates itself names the build folder in every console-script launcher,
+    and the publish rename breaks them.
+    """
+    calls: list[tuple[str, Path]] = []
+    monkeypatch.setattr(
+        composer_mod, "uv_venv", lambda project_dir: calls.append(("venv", project_dir))
+    )
+
+    def fake_sync(project_dir: Path) -> None:
+        calls.append(("sync", project_dir))
+        _fake_venv(project_dir)
+
+    resolve_patch, lock_patch, sync_patch = _patch_resolve_and_uv()
+    with resolve_patch, lock_patch as lock_mock, sync_patch as sync_mock:
+        lock_mock.side_effect = lambda project_dir: calls.append(("lock", project_dir))
+        sync_mock.side_effect = fake_sync
+        venv = compose_env(_simple_plugin(), core_source=PYPI_CORE, cache_root=tmp_path)
+
+    assert [step for step, _dir in calls] == ["lock", "venv", "sync"]
+    (build_dir,) = {project_dir for _step, project_dir in calls}
+    assert build_dir.name.startswith(f"{venv.parent.name}.building.")
+
+
+def test_cache_hit_on_entry_without_relocatable_flag_rebuilds(tmp_path: Path):
+    """A published venv whose pyvenv.cfg lacks ``relocatable = true`` cannot serve."""
+    first = _compose_once(tmp_path)
+    cfg = first / "pyvenv.cfg"
+    cfg.write_text(
+        cfg.read_text(encoding="utf-8").replace("relocatable = true\n", ""),
+        encoding="utf-8",
+    )
+    second, locks = _compose_again(tmp_path)
+    assert (first, locks) == (second, 1)
+    assert len([p for p in tmp_path.iterdir() if ".broken." in p.name]) == 1
+    assert "relocatable = true" in (second / "pyvenv.cfg").read_text(encoding="utf-8")
+
+
+def test_compose_env_refuses_to_publish_non_relocatable_venv(tmp_path: Path):
+    """A sync that leaves no relocatable venv fails the compose; nothing is published.
+
+    Publishing it would hand out broken launchers, and the hit check would
+    then rebuild the entry on every compose.
+    """
+    resolve_patch, lock_patch, sync_patch = _patch_resolve_and_uv()
+    with resolve_patch, lock_patch, sync_patch as sync_mock:
+        sync_mock.side_effect = lambda project_dir: _fake_venv(
+            project_dir, relocatable=False
+        )
+        with pytest.raises(ComposerError, match="relocatable") as excinfo:
+            compose_env(_simple_plugin(), core_source=PYPI_CORE, cache_root=tmp_path)
+
+    assert "CUVIS_UV" in str(excinfo.value)
+    dirs = [p.name for p in tmp_path.iterdir() if p.is_dir()]
+    building = [name for name in dirs if ".building." in name]
+    assert len(building) == 1  # kept for forensics, like a failed sync
+    published = building[0].split(".building.")[0]
+    assert published not in dirs
+    assert not (tmp_path / building[0] / ".ready").exists()
+
+
+@pytest.mark.parametrize(
+    ("cfg_tail", "serves"),
+    [
+        ("relocatable = true\n", True),
+        ("relocatable = True\n", True),
+        ("relocatable=true\n", True),
+        ("relocatable = false\n", False),
+        ("", False),
+    ],
+)
+def test_entry_defect_requires_the_relocatable_flag(
+    tmp_path: Path, cfg_tail: str, serves: bool
+):
+    _fake_venv(tmp_path, relocatable=False)
+    venv = tmp_path / ".venv"
+    cfg = venv / "pyvenv.cfg"
+    cfg.write_text(cfg.read_text(encoding="utf-8") + cfg_tail, encoding="utf-8")
+
+    defect = composer_mod._entry_defect(venv)
+
+    if serves:
+        assert defect is None
+    else:
+        assert defect is not None and "relocatable" in defect
+
+
+def test_entry_defect_reports_a_missing_home_before_the_relocatable_flag(
+    tmp_path: Path,
+):
+    """The interpreter-home check keeps its message when both are wrong."""
+    _fake_venv(tmp_path, home=tmp_path / "gone", relocatable=False)
+    defect = composer_mod._entry_defect(tmp_path / ".venv")
+    assert defect is not None and "missing interpreter home" in defect

@@ -1,6 +1,6 @@
-"""Thin subprocess wrapper around ``uv lock`` and ``uv sync``.
+"""Thin subprocess wrapper around ``uv lock``, ``uv venv`` and ``uv sync``.
 
-A single shim so tests can mock both invocations and the composer has
+A single shim so tests can mock the invocations and the composer has
 one place to surface errors.
 """
 
@@ -23,8 +23,9 @@ from cuvis_ai_core.orchestrator.env_config import number_from_env
 # wheels (about 5 GB) when the uv cache is empty; uv's own read timeout
 # (UV_HTTP_TIMEOUT, 30 s) fails a stalled transfer long before this, so the
 # ceiling is a backstop, not the progress check. CUVIS_UV_TIMEOUT_SECONDS
-# raises or lowers it for ``uv lock`` and ``uv sync``; one provisioning call
-# budgets lock + sync + the spawner's endpoint and health deadlines.
+# raises or lowers it for each of ``uv lock``, ``uv venv`` and ``uv sync``; one
+# provisioning call budgets lock + venv + sync + the spawner's endpoint and
+# health deadlines.
 _DEFAULT_TIMEOUT = 1500
 _TIMEOUT_ENV = "CUVIS_UV_TIMEOUT_SECONDS"
 # uv announces a held cache lock on stderr the moment it starts waiting and
@@ -97,16 +98,60 @@ def uv_lock(project_dir: Path, *, timeout: float | None = None) -> None:
     )
 
 
+def _project_venv(project_dir: Path) -> Path:
+    """The ``.venv`` of ``project_dir`` as an absolute path.
+
+    Absolute because uv resolves a relative ``UV_PROJECT_ENVIRONMENT``
+    against the project root, not the working directory.
+    """
+    return (project_dir / ".venv").absolute()
+
+
+def _pinned_project_env(project_dir: Path) -> dict[str, str]:
+    """Pin ``UV_PROJECT_ENVIRONMENT`` to the project's own ``.venv``.
+
+    ``uv sync`` installs into the folder the variable names, so a value the
+    server inherited from its shell would leave ``<project_dir>/.venv``
+    empty while the composer checks and publishes it.
+    """
+    return {"UV_PROJECT_ENVIRONMENT": str(_project_venv(project_dir))}
+
+
+def uv_venv(project_dir: Path, *, timeout: float | None = None) -> None:
+    """Run ``uv venv --relocatable`` for ``<project_dir>/.venv``.
+
+    The composer builds in a temporary folder and renames it on publish. A
+    relocatable venv's console-script launchers find their interpreter
+    relative to themselves, so they survive that rename; ``uv sync`` keeps
+    an existing relocatable venv relocatable. ``--project`` makes uv read the
+    project's ``requires-python``, as ``uv sync`` does. ``timeout`` defaults
+    to ``CUVIS_UV_TIMEOUT_SECONDS``.
+    """
+    _run_uv(
+        [
+            _uv_executable(),
+            "venv",
+            "--relocatable",
+            "--project",
+            str(project_dir),
+            str(_project_venv(project_dir)),
+        ],
+        timeout=_resolved_timeout(timeout),
+        env=_pinned_project_env(project_dir),
+    )
+
+
 def uv_sync(project_dir: Path, *, timeout: float | None = None) -> None:
     """Run ``uv sync --project <project_dir>``.
 
-    Materialises ``<project_dir>/.venv`` against the lockfile uv
-    produced in :func:`uv_lock`. ``timeout`` defaults to
+    Fills ``<project_dir>/.venv`` (created by :func:`uv_venv`) against the
+    lockfile uv produced in :func:`uv_lock`. ``timeout`` defaults to
     ``CUVIS_UV_TIMEOUT_SECONDS``.
     """
     _run_uv(
         [_uv_executable(), "sync", "--project", str(project_dir)],
         timeout=_resolved_timeout(timeout),
+        env=_pinned_project_env(project_dir),
     )
 
 
@@ -223,8 +268,13 @@ def _pump_lines(stream, sink: list[str]) -> None:
             sink.append(line)
 
 
-def _run_uv(cmd: list[str], *, timeout: float) -> None:
-    """Execute one uv command, mapping every failure to ``UvRunnerError``."""
+def _run_uv(
+    cmd: list[str], *, timeout: float, env: dict[str, str] | None = None
+) -> None:
+    """Execute one uv command, mapping every failure to ``UvRunnerError``.
+
+    ``env`` entries override the inherited environment for this command only.
+    """
     logger.debug(f"uv invocation: {' '.join(cmd)}")
     started = time.monotonic()
     try:
@@ -234,6 +284,7 @@ def _run_uv(cmd: list[str], *, timeout: float) -> None:
             capture_output=True,
             text=True,
             timeout=timeout,
+            env={**os.environ, **env} if env else None,
         )
     except FileNotFoundError as exc:
         # Belt and braces: _uv_executable() resolves before we get here, but a

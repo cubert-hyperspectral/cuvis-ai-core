@@ -25,6 +25,7 @@ from cuvis_ai_core.orchestrator.uv_runner import (
     uv_cache_prune,
     uv_lock,
     uv_sync,
+    uv_venv,
 )
 
 
@@ -47,6 +48,55 @@ def test_uv_sync_builds_expected_argv(pinned_uv):
     with patch("cuvis_ai_core.orchestrator.uv_runner.subprocess.run") as run:
         uv_sync(Path("proj"))
     assert run.call_args.args[0] == [pinned_uv, "sync", "--project", str(Path("proj"))]
+
+
+def test_uv_venv_builds_relocatable_argv(pinned_uv):
+    with patch("cuvis_ai_core.orchestrator.uv_runner.subprocess.run") as run:
+        uv_venv(Path("proj"))
+    assert run.call_args.args[0] == [
+        pinned_uv,
+        "venv",
+        "--relocatable",
+        "--project",
+        str(Path("proj")),
+        str((Path("proj") / ".venv").absolute()),
+    ]
+    assert run.call_args.kwargs["check"] is True
+
+
+def test_uv_venv_and_sync_pin_the_project_environment(pinned_uv, monkeypatch):
+    """An exported ``UV_PROJECT_ENVIRONMENT`` must not send the install elsewhere.
+
+    ``uv sync`` would fill the folder it names while the composer checks and
+    publishes ``<project>/.venv``. The pin is absolute: uv resolves a relative
+    value against the project root.
+    """
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", str(Path("elsewhere").absolute()))
+    monkeypatch.setenv("CUVIS_UV_RUNNER_TEST_MARKER", "kept")
+    with patch("cuvis_ai_core.orchestrator.uv_runner.subprocess.run") as run:
+        uv_venv(Path("proj"))
+        uv_sync(Path("proj"))
+    expected = str((Path("proj") / ".venv").absolute())
+    assert len(run.call_args_list) == 2
+    for call in run.call_args_list:
+        env = call.kwargs["env"]
+        assert env["UV_PROJECT_ENVIRONMENT"] == expected
+        assert env["CUVIS_UV_RUNNER_TEST_MARKER"] == "kept"
+
+
+def test_uv_lock_keeps_the_inherited_environment(pinned_uv):
+    """``uv lock`` installs nothing, so it runs with the plain inherited env."""
+    with patch("cuvis_ai_core.orchestrator.uv_runner.subprocess.run") as run:
+        uv_lock(Path("proj"))
+    assert run.call_args.kwargs.get("env") is None
+
+
+def test_uv_venv_reads_the_uv_timeout_knob(pinned_uv, monkeypatch):
+    monkeypatch.setenv("CUVIS_UV_TIMEOUT_SECONDS", "42.5")
+    with patch("cuvis_ai_core.orchestrator.uv_runner.subprocess.run") as run:
+        uv_venv(Path("proj"))
+        uv_venv(Path("proj"), timeout=7)
+    assert [c.kwargs["timeout"] for c in run.call_args_list] == [42.5, 7]
 
 
 def test_cuvis_uv_override_beats_path_lookup(monkeypatch):

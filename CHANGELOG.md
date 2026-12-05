@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Console scripts in a composed environment work. The composer builds each environment in a temporary folder and renames it on publish, and `uv sync` wrote that folder's python path into every launcher in `Scripts` (Windows: "Failed to canonicalize script path") or `bin` (Linux: a shebang naming the old folder). The spawner puts that folder first on the runtime's PATH, so any tool a plugin or a user called by name inside the environment failed. The composer now creates the venv with `uv venv --relocatable` before `uv sync`, and a fresh build or a cache hit whose `pyvenv.cfg` lacks `relocatable = true` is not served: a build fails the compose with a `ComposerError` that names `CUVIS_UV`, a published entry is moved aside and rebuilt. `COMPOSER_SCHEMA_VERSION` is now 6, so every environment composed by 0.21.1 or earlier is composed once more on first use, and the old one is evicted as schema-stale once idle.
+- The composer's `uv venv` and `uv sync` run with `UV_PROJECT_ENVIRONMENT` set to the entry's own `.venv`. A value the server inherited from its shell sent the install to that folder and left the entry without one.
+- `CUVIS_UV_TIMEOUT_SECONDS` bounds the new `uv venv` step too, so the worst case of one load is lock + venv + sync + endpoint + health (5220 s at the defaults).
+
 ## 0.21.1 - 2026-12-04
 
 - `ListAvailableNodes` lists a built-in node whose docstring cannot be read (a `__doc__` that raises) with an empty `doc_summary`. The error made the whole answer fail with INTERNAL.
