@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `filelock` floor and lock move from 4.2.4 to 4.3.3. pip-audit reported 30 advisories against 4.2.4, which failed the Security scanning job on main and on every pull request. The package takes `FileLock` and `Timeout` from it in the environment composer, the data provisioning cache and the TensorRT engine cache; both keep their API in 4.3.
+
 ## 0.21.2 - 2026-12-05
 
 - Console scripts in a composed environment work. The composer builds each environment in a temporary folder and renames it on publish, and `uv sync` wrote that folder's python path into every launcher in `Scripts` (Windows: "Failed to canonicalize script path") or `bin` (Linux: a shebang naming the old folder). The spawner puts that folder first on the runtime's PATH, so any tool a plugin or a user called by name inside the environment failed. The composer now creates the venv with `uv venv --relocatable` before `uv sync`, and a fresh build or a cache hit whose `pyvenv.cfg` lacks `relocatable = true` is not served: a build fails the compose with a `ComposerError` that names `CUVIS_UV`, a published entry is moved aside and rebuilt. `COMPOSER_SCHEMA_VERSION` is now 6, so every environment composed by 0.21.1 or earlier is composed once more on first use, and the old one is evicted as schema-stale once idle.
