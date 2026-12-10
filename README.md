@@ -31,7 +31,7 @@ Pipelines are built from reusable modular nodes and can be extended with custom 
 
 CUVIS.AI bridges the gap between hyperspectral hardware and real world applications and enables faster development, testing, and deployment of new solutions.
 
-**cuvis-ai-core** is the foundational framework underneath CUVIS.AI. While the [cuvis-ai](https://github.com/cubert-hyperspectral/cuvis-ai) repository contains the catalog of domain-specific nodes and pre-built models, **cuvis-ai-core** provides the essential infrastructure that makes those modular pipelines work:
+**`cuvis-ai-core`** is the foundational framework underneath CUVIS.AI. While the [`cuvis-ai`](https://github.com/cubert-hyperspectral/cuvis-ai) repository contains the catalog of domain-specific nodes and pre-built models, **`cuvis-ai-core`** provides the essential infrastructure that makes those modular pipelines work:
 
 - **Node System**: Base classes for creating processing nodes with typed input/output ports
 - **Pipeline Infrastructure**: Graph-based pipeline orchestration, execution, and visualization
