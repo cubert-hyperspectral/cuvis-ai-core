@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The README banner follows the reader's light or dark theme, and the README writes the product name as CUVIS.AI.
 - `filelock` floor and lock move from 4.2.4 to 4.3.3. pip-audit reported 30 advisories against 4.2.4, which failed the Security scanning job on main and on every pull request. The package takes `FileLock` and `Timeout` from it in the environment composer, the data provisioning cache and the TensorRT engine cache; both keep their API in 4.3.
 
 ## 0.21.2 - 2026-12-05

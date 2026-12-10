@@ -1,4 +1,4 @@
-# Cuvis.AI Core
+# CUVIS.AI Core
 
 
 
@@ -23,15 +23,15 @@
 
 ## Overview
 
-Cuvis.AI is an opensource and extensible framework for building AI powered processing pipelines for hyperspectral video data.
+CUVIS.AI is an opensource and extensible framework for building AI powered processing pipelines for hyperspectral video data.
 
 It allows you to process and structure spectral data, train and apply machine learning models, visualize and interpret results, and deploy applications in real time environments.
 
 Pipelines are built from reusable modular nodes and can be extended with custom plugins or external integrations.
 
-Cuvis.AI bridges the gap between hyperspectral hardware and real world applications and enables faster development, testing, and deployment of new solutions.
+CUVIS.AI bridges the gap between hyperspectral hardware and real world applications and enables faster development, testing, and deployment of new solutions.
 
-**cuvis-ai-core** is the foundational framework underneath Cuvis.AI. While the [cuvis-ai](https://github.com/cubert-hyperspectral/cuvis-ai) repository contains the catalog of domain-specific nodes and pre-built models, **cuvis-ai-core** provides the essential infrastructure that makes those modular pipelines work:
+**cuvis-ai-core** is the foundational framework underneath CUVIS.AI. While the [cuvis-ai](https://github.com/cubert-hyperspectral/cuvis-ai) repository contains the catalog of domain-specific nodes and pre-built models, **cuvis-ai-core** provides the essential infrastructure that makes those modular pipelines work:
 
 - **Node System**: Base classes for creating processing nodes with typed input/output ports
 - **Pipeline Infrastructure**: Graph-based pipeline orchestration, execution, and visualization
@@ -43,7 +43,7 @@ Cuvis.AI bridges the gap between hyperspectral hardware and real world applicati
 
 This separation allows the core framework to evolve independently while the catalog of domain-specific nodes grows through a plugin architecture.
 
-The words the framework uses are defined in the [Cuvis.AI glossary](https://github.com/cubert-hyperspectral/cuvis-ai/blob/main/GLOSSARY.md).
+The words the framework uses are defined in the [CUVIS.AI glossary](https://github.com/cubert-hyperspectral/cuvis-ai/blob/main/GLOSSARY.md).
 
 - **Website:** https://www.cubert-hyperspectral.com/
 - **Support:** http://support.cubert-hyperspectral.com/
