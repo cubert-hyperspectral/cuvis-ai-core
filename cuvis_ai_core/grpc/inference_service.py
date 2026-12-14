@@ -82,7 +82,7 @@ def _evaluation_mode(pipeline: Any) -> Generator[None, None, None]:
 
 
 class InferenceService:
-    """Inference operations for Cuvis AI."""
+    """Inference operations for CUVIS.AI."""
 
     def __init__(self, session_manager: SessionManager) -> None:
         self.session_manager = session_manager

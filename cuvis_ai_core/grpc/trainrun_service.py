@@ -150,7 +150,7 @@ class TrainRunService:
         if request.save_weights and session.pipeline is not None:
             # The checkpoint is the pipeline yaml's sibling (`<stem>.pt`), the one
             # place every loader looks: `CuvisPipeline.load_pipeline`, the CLI
-            # restore, pipeline discovery and the CuvisNEXT pickers all derive the
+            # restore, pipeline discovery and the CUVIS.NEXT pickers all derive the
             # weights path from the *pipeline* yaml, never from the trainrun yaml.
             # A live pipeline always has its sibling written above.
             weights_path_obj = sibling_pipeline_path.with_suffix(".pt")

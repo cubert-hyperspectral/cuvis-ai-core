@@ -206,7 +206,7 @@ def test_save_train_run_names_weights_after_the_pipeline_sibling(
 ):
     """The checkpoint is `<pipeline yaml stem>.pt`, so every loader finds it by default.
 
-    `CuvisPipeline.load_pipeline`, the CLI restore and the CuvisNEXT pickers derive the
+    `CuvisPipeline.load_pipeline`, the CLI restore and the CUVIS.NEXT pickers derive the
     weights path from the pipeline yaml; a checkpoint named after the trainrun yaml
     (`tr.pt` beside `tr_pipeline.yaml`) was invisible to all of them.
     """
