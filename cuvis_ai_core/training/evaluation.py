@@ -217,8 +217,13 @@ def evaluate_split(
 ) -> EvaluationSummary:
     """Run one evaluation pass and reduce the metric nodes over it.
 
-    Every pooled metric object is reset before the pass, so an earlier pass never leaks
-    into this one. Per batch, each metric node's ``metrics`` port (a list of
+    Before the first batch, also when the loader yields none, every metric node that
+    declares a ``metrics`` port is reset through its own ``reset()`` where it has one,
+    and every pooled metric object is reset, so an earlier pass never leaks into this
+    one, not even through state a node keeps outside torchmetrics. A node in
+    ``metric_nodes`` without a ``metrics`` port adds nothing to the summary and is not
+    reset: its ``reset()`` may clear what it learned. Per batch, each metric node's
+    ``metrics`` port (a list of
     :class:`~cuvis_ai_schemas.execution.Metric`) contributes its non-pooled values to a
     running mean; at the end each pooled object is reduced once by ``compute()``. Keys are
     ``<node>/<metric>``, the names the gradient trainer logs; two nodes that report the
@@ -226,6 +231,9 @@ def evaluate_split(
     loader returns an empty summary with zero frames.
     """
     for node in metric_nodes:
+        reset = getattr(node, "reset", None)
+        if "metrics" in node.OUTPUT_SPECS and callable(reset):
+            reset()
         for obj in _pooled_objects(node).values():
             obj.reset()
 
