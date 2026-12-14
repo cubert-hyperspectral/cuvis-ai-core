@@ -20,7 +20,8 @@ from __future__ import annotations
 import copy
 import json
 import tempfile
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -885,6 +886,28 @@ def deploy_plugins(
     return kept
 
 
+#: Device types whose autocast an export turns off for its duration.
+_AUTOCAST_DEVICE_TYPES = ("cpu", "cuda", "xpu", "mps")
+
+
+@contextmanager
+def _without_autocast() -> Generator[None, None, None]:
+    """Run the body with every autocast the caller has open turned off.
+
+    The dynamo exporter records the casts of an open autocast into the graph, so a
+    span traced inside a bfloat16 autocast gets bfloat16 Conv inputs, which ONNX
+    Runtime refuses, and the parity runs would compare half precision. Each enabled
+    device type is disabled on its own; the caller's autocast is back on exit, also
+    when the body raises.
+    """
+    with ExitStack() as stack:
+        for device_type in _AUTOCAST_DEVICE_TYPES:
+            if torch.is_autocast_enabled(device_type):
+                stack.enter_context(torch.autocast(device_type, enabled=False))
+        yield
+
+
+@_without_autocast()
 def export_deployment(
     pipeline: CuvisPipeline,
     out_dir: str | Path,
@@ -903,6 +926,9 @@ def export_deployment(
     capabilities: Mapping[str, Iterable[Any]] | None = None,
 ) -> Deployment:
     """Export the span between ``inputs`` and ``outputs`` and write its deploy folder.
+
+    The export runs without the caller's autocast: the graph and the parity checks
+    are float32 as outside one, and the autocast is back when the call returns.
 
     Parameters
     ----------

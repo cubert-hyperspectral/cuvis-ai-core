@@ -82,6 +82,20 @@ class _Untraceable(Node):
         return {"scaled": data * (total / total)}
 
 
+class _Conv(Node):
+    """A 1x1 convolution over the channels of a BHWC cube."""
+
+    INPUT_SPECS = {"data": _CUBE}
+    OUTPUT_SPECS = {"mapped": _CUBE}
+
+    def __init__(self, channels: int = 4, **kwargs) -> None:
+        super().__init__(channels=channels, **kwargs)
+        self.conv = torch.nn.Conv2d(channels, channels, kernel_size=1)
+
+    def forward(self, data, **_):
+        return {"mapped": self.conv(data.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)}
+
+
 class _ListOut(Node):
     INPUT_SPECS = {"data": _CUBE}
     OUTPUT_SPECS = {"values": _VEC}
@@ -492,3 +506,76 @@ def test_export_deployment_drops_a_plugin_whose_only_nodes_went_into_the_span(tm
 
     config = yaml.safe_load(result.yaml_path.read_text(encoding="utf-8"))
     assert config["plugins"] == ["mock_rest", "cuvis_ai_onnx"]
+
+
+def _conv_pipeline() -> CuvisPipeline:
+    torch.manual_seed(3)
+    conv, scale = _Conv(name="conv"), _Scale(name="scale")
+    pipeline = CuvisPipeline("conv")
+    pipeline.connect(conv.outputs.mapped, scale.inputs.data)
+    return pipeline
+
+
+_CONV_CUT = {"inputs": ["conv.data"], "outputs": ["scale.scaled"]}
+
+
+def _conv_examples() -> list[dict[str, torch.Tensor]]:
+    torch.manual_seed(4)
+    return [{"conv.data": torch.rand(1, 6, 6, 4)} for _ in range(2)]
+
+
+def _graph_summary(path) -> tuple[list[str], list[int], list[int]]:
+    """Op types, input element types and output element types of an ONNX file."""
+    import onnx
+
+    graph = onnx.load(str(path)).graph
+    return (
+        [node.op_type for node in graph.node],
+        [value.type.tensor_type.elem_type for value in graph.input],
+        [value.type.tensor_type.elem_type for value in graph.output],
+    )
+
+
+def test_export_inside_an_autocast_writes_the_graph_of_an_export_outside_it(tmp_path):
+    # Traced inside the caller's bfloat16 autocast, the graph got bfloat16 Conv
+    # inputs, which ONNX Runtime refuses (seen with DynUNet in cuvis-ai-unet PR 11).
+    import onnx
+
+    from cuvis_ai_core.pipeline.export import export_deployment
+
+    outside = export_deployment(
+        _conv_pipeline(), tmp_path / "outside", examples=_conv_examples(), **_CONV_CUT
+    )
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        inside = export_deployment(
+            _conv_pipeline(),
+            tmp_path / "inside",
+            examples=_conv_examples(),
+            **_CONV_CUT,
+        )
+        assert torch.is_autocast_enabled("cpu")
+        assert torch.get_autocast_dtype("cpu") == torch.bfloat16
+
+    float32 = onnx.TensorProto.FLOAT
+    ops, inputs, outputs = _graph_summary(inside.onnx_path)
+    assert "Conv" in ops
+    assert inputs == [float32] and outputs == [float32]
+    assert (ops, inputs, outputs) == _graph_summary(outside.onnx_path)
+    assert inside.sidecar["onnx_md5"] == outside.sidecar["onnx_md5"]
+    assert inside.sidecar["span"]["outputs"] == outside.sidecar["span"]["outputs"]
+    assert inside.sidecar["parity"]["max_abs_diff"]["scale.scaled"] <= 1e-5
+
+
+def test_a_refused_export_leaves_the_callers_autocast_as_it_was(tmp_path):
+    from cuvis_ai_core.pipeline.export import SpanExportError, export_deployment
+
+    pipeline, _ = _anomaly_pipeline()
+    examples = _examples()
+    examples[1]["select.wavelengths"] = examples[1]["select.wavelengths"] + 1.0
+
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        with pytest.raises(SpanExportError, match="select.wavelengths"):
+            export_deployment(pipeline, tmp_path, examples=examples, **_ANOMALY_CUT)
+        assert torch.is_autocast_enabled("cpu")
+        assert torch.get_autocast_dtype("cpu") == torch.bfloat16
+    assert not torch.is_autocast_enabled("cpu")
