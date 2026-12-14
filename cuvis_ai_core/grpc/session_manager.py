@@ -7,6 +7,8 @@ import shutil
 import threading
 import time
 import uuid
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -30,6 +32,53 @@ from cuvis_ai_core.utils.path_confinement import (
 )
 
 from .helpers import get_server_base_dir
+
+
+class TrainingGate:
+    """Keeps the Inference requests and the training runs of one session apart.
+
+    Both switch the modes of the same modules: an inference puts them in evaluation
+    mode for its forward and back afterwards, a run switches them for training and
+    validation. A run that starts closes the gate, waits for the requests already
+    through it, and opens it again when it ends; a request that finds the gate
+    closed is refused. Requests do not wait for each other.
+    """
+
+    def __init__(self) -> None:
+        self._condition = threading.Condition()
+        self._requests = 0
+        self._training = False
+
+    @property
+    def training(self) -> bool:
+        """Whether a training run holds the gate."""
+        return self._training
+
+    @contextmanager
+    def inference(self) -> Generator[bool, None, None]:
+        """Pass one request through; yields ``False`` when a run holds the gate."""
+        with self._condition:
+            admitted = not self._training
+            if admitted:
+                self._requests += 1
+        try:
+            yield admitted
+        finally:
+            if admitted:
+                with self._condition:
+                    self._requests -= 1
+                    self._condition.notify_all()
+
+    def close_for_training(self) -> None:
+        """Refuse new requests, then wait until the requests in flight are done."""
+        with self._condition:
+            self._training = True
+            self._condition.wait_for(lambda: self._requests == 0)
+
+    def open_after_training(self) -> None:
+        """Let requests through again."""
+        with self._condition:
+            self._training = False
 
 
 class ChildStillRunning(RuntimeError):
@@ -100,6 +149,12 @@ class SessionState:
     # boundary), never at Train-stream entry, so a stop issued between trainer
     # phases still cancels the not-yet-started phase of the same run.
     stop_event: threading.Event = field(default_factory=threading.Event)
+    # Closed while a training run of this session is on its worker thread (every
+    # trainer type and the post-fit steps), opened when that thread ends, also
+    # after a failure or a dropped stream. Inference is refused while it is closed.
+    training_gate: TrainingGate = field(
+        default_factory=TrainingGate, repr=False, compare=False
+    )
     # Last TrainResponse yielded on this session's Train stream; what
     # GetTrainStatus reports.
     latest_train_response: Any | None = None
@@ -601,4 +656,4 @@ class SessionManager:
         return list(self._sessions.keys())
 
 
-__all__ = ["SessionManager", "SessionState", "default_search_paths"]
+__all__ = ["SessionManager", "SessionState", "TrainingGate", "default_search_paths"]

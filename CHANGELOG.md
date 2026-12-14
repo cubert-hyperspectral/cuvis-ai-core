@@ -4,6 +4,9 @@
 
 - The README banner follows the reader's light or dark theme, and the README writes the product name as CUVIS.AI.
 - `filelock` floor and lock move from 4.2.4 to 4.3.3. pip-audit reported 30 advisories against 4.2.4, which failed the Security scanning job on main and on every pull request. The package takes `FileLock` and `Timeout` from it in the environment composer, the data provisioning cache and the TensorRT engine cache; both keep their API in 4.3.
+- An `Inference` request runs the pipeline with every torch module in evaluation mode and inside `torch.no_grad()`, TorchScript submodules included. Until now the forward ran in whatever mode the modules were in, which after a load is training mode: BatchNorm normalized each request with that request's own statistics and moved its running statistics on every call, dropout stayed active, and autograd recorded every inference. A served pipeline that holds BatchNorm or dropout therefore gives another output than before, the one its training intended.
+- The mode each module had is put back after the request, also when the forward raises, so a training that follows on the same session is not affected.
+- An `Inference` request on a session whose training run is active (a `Train` stream of any trainer type, the post-fit steps included) is answered with `FAILED_PRECONDITION`. The run switches the modes itself, Lightning for example puts the modules in evaluation mode for validation, and an inference that switched them back afterwards could leave validation in training mode. Before, such a request ran and its BatchNorm layers moved the running statistics of the model in training.
 
 ## 0.21.2 - 2026-12-05
 

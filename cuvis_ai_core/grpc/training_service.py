@@ -54,7 +54,7 @@ from .error_handling import (
     get_session_or_error,
     grpc_handler,
 )
-from .session_manager import SessionManager, SessionState
+from .session_manager import SessionManager, SessionState, TrainingGate
 from .v1 import cuvis_ai_pb2
 
 if TYPE_CHECKING:  # pragma: no cover - for type hints only
@@ -781,7 +781,9 @@ class TrainingService:
         # worker thread, so each node's start, batches and end reach the stream
         # while it runs. A StopTrain raises TrainingCancelled inside the fit;
         # the drain re-raises it and train() maps it to the CANCELLED response.
-        yield from self._drain_worker(trainer.fit, progress_queue, session.stop_event)
+        yield from self._drain_worker(
+            trainer.fit, progress_queue, session.stop_event, session.training_gate
+        )
         session.trainer = trainer
         session.weights_source = "fit"
 
@@ -886,7 +888,9 @@ class TrainingService:
         )
         session.trainer = trainer
 
-        yield from self._drain_worker(trainer.fit, progress_queue, session.stop_event)
+        yield from self._drain_worker(
+            trainer.fit, progress_queue, session.stop_event, session.training_gate
+        )
         session.weights_source = "fit"
 
         result = post_fit.result
@@ -1035,7 +1039,9 @@ class TrainingService:
             """The steps, on the worker thread."""
             results.append(post_fit.run(session.pipeline, datamodule, restore=restore))
 
-        yield from self._drain_worker(_run, progress_queue, session.stop_event)
+        yield from self._drain_worker(
+            _run, progress_queue, session.stop_event, session.training_gate
+        )
         outcome = (
             results[0].calibration
             if results
@@ -1050,9 +1056,14 @@ class TrainingService:
         run: Callable[[], object],
         progress_queue: "queue.Queue[cuvis_ai_pb2.TrainResponse]",
         stop_event: threading.Event,
+        gate: TrainingGate,
     ) -> Iterator[cuvis_ai_pb2.TrainResponse]:
         """Run ``run`` on a worker thread and yield the queued responses while it runs.
 
+        The session's ``gate`` closes before the thread starts, once the Inference
+        requests in flight are done, and opens when the thread ends, also after a
+        failure and when the stream is dropped; requests that arrive meanwhile are
+        refused, so no inference switches module modes under the run.
         When the thread is done the drain empties the queue, then the run's
         outcome is decided (``_run_outcome``): an error is raised as is, a
         requested stop as :class:`TrainingCancelled`.
@@ -1075,10 +1086,16 @@ class TrainingService:
                 # precedence over the error.
                 stop_set_at_failure = stop_event.is_set()
             finally:
+                gate.open_after_training()
                 complete.set()
 
+        gate.close_for_training()
         thread = threading.Thread(target=_target, daemon=True)
-        thread.start()
+        try:
+            thread.start()
+        except BaseException:
+            gate.open_after_training()
+            raise
 
         while not complete.is_set() or not progress_queue.empty():
             try:

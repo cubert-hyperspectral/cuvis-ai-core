@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from contextlib import ExitStack
+from collections.abc import Generator, Iterable
+from contextlib import ExitStack, contextmanager
 from typing import Any
 
 import grpc
@@ -22,6 +22,65 @@ from .session_manager import SessionManager
 from .v1 import cuvis_ai_pb2
 
 
+def _modules_in_training_mode(
+    layers: Iterable[torch.nn.Module],
+) -> list[torch.nn.Module]:
+    """Every module at or below ``layers`` whose ``training`` flag is set, each once.
+
+    An explicit walk over the child tables instead of ``nn.Module.modules()``: this
+    runs before every inference request, and the walk costs a fraction per module.
+    A module shared by several parents is visited once, as ``modules()`` does.
+    """
+    found: list[torch.nn.Module] = []
+    seen: set[int] = set()
+    stack: list[torch.nn.Module | None] = list(layers)
+    while stack:
+        module = stack.pop()
+        if module is None or id(module) in seen:
+            continue
+        seen.add(id(module))
+        if module.training:
+            found.append(module)
+        stack.extend(module._modules.values())
+    return found
+
+
+def _set_training_flag(modules: Iterable[torch.nn.Module], training: bool) -> None:
+    """Set ``training`` on each module, bypassing ``nn.Module.__setattr__`` where it can.
+
+    That method tests every assignment for parameters, buffers and child modules,
+    which makes a plain flag several times as expensive as the walk that found the
+    module. For an ordinary module the flag is a plain attribute, so the plain setter
+    does the same. A TorchScript module keeps its flag in the compiled module, which
+    only its own ``__setattr__`` reaches; its BatchNorm follows that flag.
+    """
+    for module in modules:
+        if isinstance(module, torch.jit.ScriptModule):
+            module.training = training
+        else:
+            object.__setattr__(module, "training", training)
+
+
+@contextmanager
+def _evaluation_mode(pipeline: Any) -> Generator[None, None, None]:
+    """Run the body with the pipeline in evaluation mode and without gradients.
+
+    The stage of a forward only selects which nodes run. Layers such as BatchNorm
+    and dropout follow the mode of their module, so an inference has to set it.
+    The modules that were in training mode get it back afterwards, also when the
+    body raises, so a training that follows on the same session finds the pipeline
+    as it left it. The flags are set directly: a ``train()`` override of a module
+    is not called.
+    """
+    switched = _modules_in_training_mode(pipeline.torch_layers)
+    _set_training_flag(switched, False)
+    try:
+        with torch.no_grad():
+            yield
+    finally:
+        _set_training_flag(switched, True)
+
+
 class InferenceService:
     """Inference operations for Cuvis AI."""
 
@@ -34,15 +93,31 @@ class InferenceService:
         request: cuvis_ai_pb2.InferenceRequest,
         context: grpc.ServicerContext,
     ) -> cuvis_ai_pb2.InferenceResponse:
-        """Run a forward pass for the requested session."""
+        """Run a forward pass for the requested session.
+
+        The forward runs in evaluation mode and without gradients; the modes of
+        the pipeline's modules are as before when the call returns. While the
+        session's training run is active the request is refused with
+        ``FAILED_PRECONDITION``: the run switches the modes itself, and an
+        inference that switched them too could leave validation in training mode.
+        """
         resolved = get_session_and_pipeline(
             self.session_manager, request.session_id, context
         )
         if resolved is None:
             return cuvis_ai_pb2.InferenceResponse()
-        _, pipeline = resolved
+        session, pipeline = resolved
 
         with ExitStack() as stack:
+            # Entered first, so it is left last: a training run that starts now
+            # waits until this request has put every mode back.
+            if not stack.enter_context(session.training_gate.inference()):
+                context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+                context.set_details(
+                    f"Session {request.session_id} is training; send the Inference "
+                    "request after the Train stream has ended."
+                )
+                return cuvis_ai_pb2.InferenceResponse()
             # copy_tensors=False yields zero-copy views into the input buffers; the
             # cube may be a read-only shared-memory mapping held open by `stack`.
             # Inputs are read-only: nodes must not mutate them in place, and no view
@@ -63,12 +138,13 @@ class InferenceService:
             # With an explicit output filter, ports the client did not ask for
             # are released during the forward; without one every port is kept.
             output_specs = set(request.output_specs)
-            outputs = pipeline.forward(
-                batch=batch,
-                stage=ExecutionStage.INFERENCE,
-                free_consumed_ports=bool(output_specs),
-                keep_ports=self._keep_ports_for(output_specs),
-            )
+            with _evaluation_mode(pipeline):
+                outputs = pipeline.forward(
+                    batch=batch,
+                    stage=ExecutionStage.INFERENCE,
+                    free_consumed_ports=bool(output_specs),
+                    keep_ports=self._keep_ports_for(output_specs),
+                )
 
             available = [self._format_output_key(k) for k in outputs]
             logger.info(
