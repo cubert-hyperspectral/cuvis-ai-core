@@ -205,6 +205,12 @@ _CRASH_PROBE_CODES = frozenset(
     }
 )
 
+# For a call without a deadline, grpc's time_remaining() answers the seconds until
+# 2**63 s after the epoch, not the None its documentation names. Passed on as a
+# timeout, that fails the call at once with DEADLINE_EXCEEDED. No deadline a client
+# sets comes near this bound.
+_NO_DEADLINE_S = 2.0**62
+
 # Type alias for the injectable composer seam.
 ComposerFn = Callable[..., Path]
 
@@ -850,13 +856,18 @@ def forward_inference(
     request: cuvis_ai_pb2.InferenceRequest,
     context: grpc.ServicerContext,
 ) -> cuvis_ai_pb2.InferenceResponse:
-    """Parent's Inference path: route to the session's child runtime."""
+    """Parent's Inference path: route to the session's child runtime.
+
+    The call to the runtime ends with the client's: it gets the time the client has
+    left, and it is canceled when the client leaves.
+    """
     return _forward_pipeline_op(
         session_manager,
         request,
         context,
         stub_method="Inference",
         empty_response_factory=cuvis_ai_pb2.InferenceResponse,
+        follow_client=True,
     )
 
 
@@ -1041,6 +1052,7 @@ def _forward_pipeline_op(
     *,
     stub_method: str,
     empty_response_factory,
+    follow_client: bool = False,
 ):
     """Shared body for handlers that need a live pipeline (which lives in the child).
 
@@ -1049,7 +1061,8 @@ def _forward_pipeline_op(
     appropriate gRPC status code on the context. Errors raised by the
     child (via the in-memory or real RPC channel) are translated back
     onto the parent's context so the caller sees the original status
-    code instead of a generic UNKNOWN.
+    code instead of a generic UNKNOWN. ``follow_client`` is passed on to
+    :func:`_call_child_with_error_propagation`.
     """
     from cuvis_ai_core.grpc.error_handling import get_session_or_error
 
@@ -1068,7 +1081,13 @@ def _forward_pipeline_op(
         context.set_details(_LOAD_IN_FLIGHT_DETAIL)
         return empty_response_factory()
     return _call_child_with_error_propagation(
-        child, stub_method, request, context, empty_response_factory, session=session
+        child,
+        stub_method,
+        request,
+        context,
+        empty_response_factory,
+        session=session,
+        follow_client=follow_client,
     )
 
 
@@ -1194,10 +1213,34 @@ def _call_child_with_error_propagation(
     empty_response_factory,
     *,
     session: SessionState | None = None,
+    follow_client: bool = False,
 ):
-    """Invoke a child stub method and surface its status code on the parent's context."""
+    """Invoke a child stub method and surface its status code on the parent's context.
+
+    With ``follow_client``, a call over a real channel gets the time the client has
+    left and is canceled when the client leaves: the server's worker is free again,
+    and a request that still waits for its turn in the runtime gives up there. The
+    in-memory stub is called directly: its call runs in this thread.
+    """
     try:
-        return getattr(child.stub(), stub_method)(request)
+        method = getattr(child.stub(), stub_method)
+        if not (follow_client and isinstance(method, grpc.UnaryUnaryMultiCallable)):
+            return method(request)
+        remaining = context.time_remaining()
+        if remaining is not None and remaining >= _NO_DEADLINE_S:
+            remaining = None
+        call = method.future(request, timeout=remaining)
+        # grpc adds no callback once the server's RPC has ended: its client is gone.
+        if not context.add_callback(call.cancel):
+            call.cancel()
+        return call.result()
+    except grpc.FutureCancelledError:
+        context.set_code(grpc.StatusCode.CANCELLED)
+        context.set_details(
+            "The client canceled the request; the call to the runtime was canceled "
+            "with it."
+        )
+        return empty_response_factory()
     except grpc.RpcError as exc:
         _propagate_child_failure(child, exc, context, session=session)
         return empty_response_factory()

@@ -295,6 +295,38 @@ class TestInferenceEvaluationMode:
         assert moved.is_set()
         assert self.pipeline.seen_training == [False, False, False]
 
+    def test_a_waiting_request_gives_up_once_its_client_leaves(self) -> None:
+        # The request ahead keeps its turn for as long as its forward takes; a
+        # request whose client left meanwhile frees its server worker before that.
+        session = self.session_manager.get_session(self.session_id)
+        left = threading.Event()
+        self.ctx.is_active.side_effect = lambda: not left.is_set()
+        answers: queue.Queue = queue.Queue()
+
+        def request() -> None:
+            answers.put(
+                self.service.inference(
+                    cuvis_ai_pb2.InferenceRequest(session_id=self.session_id),
+                    self.ctx,
+                )
+            )
+
+        waiting = threading.Thread(target=request, daemon=True)
+        session.inference_lock.acquire()
+        try:
+            waiting.start()
+            waiting.join(timeout=0.2)
+            assert waiting.is_alive()
+            left.set()
+            waiting.join(timeout=5)
+            assert not waiting.is_alive()
+        finally:
+            session.inference_lock.release()
+
+        assert answers.get(timeout=5) == cuvis_ai_pb2.InferenceResponse()
+        self.ctx.set_code.assert_called_once_with(grpc.StatusCode.CANCELLED)
+        assert self.pipeline.seen_training is None
+
 
 class TestInferenceDuringTraining:
     """An Inference request is refused while the session's training run is active.

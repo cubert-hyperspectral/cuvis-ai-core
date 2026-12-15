@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Generator, Iterable
 from contextlib import ExitStack, contextmanager
 from typing import Any
@@ -53,14 +54,40 @@ def _set_training_flag(modules: Iterable[torch.nn.Module], training: bool) -> No
     That method tests every assignment for parameters, buffers and child modules,
     which makes a plain flag several times as expensive as the walk that found the
     module. For an ordinary module the flag is a plain attribute, so the plain setter
-    does the same. A TorchScript module keeps its flag in the compiled module, which
-    only its own ``__setattr__`` reaches; its BatchNorm follows that flag.
+    does the same. A TorchScript module keeps its flag in its compiled module, which
+    only its own ``__setattr__`` reaches, and a scripted BatchNorm reads it there.
+    The walk lists every module, so each one gets its flag here; none is set through
+    its parent.
     """
     for module in modules:
         if isinstance(module, torch.jit.ScriptModule):
             module.training = training
         else:
             object.__setattr__(module, "training", training)
+
+
+# How long a waiting Inference request holds back before it looks at its client again.
+_TURN_STEP_S = 0.05
+
+
+def _take_turn(lock: threading.Lock, context: grpc.ServicerContext) -> bool:
+    """Take ``lock`` for a request whose client is still there.
+
+    The request waits in short steps and looks at its client between them, so one
+    whose client left frees its server worker without waiting for the requests
+    ahead of it. Returns ``False``, without the lock, once the client has gone.
+    """
+    is_active = getattr(context, "is_active", None)
+    if not callable(is_active):
+        lock.acquire()
+        return True
+    while is_active():
+        if lock.acquire(timeout=_TURN_STEP_S):
+            if is_active():
+                return True
+            lock.release()
+            return False
+    return False
 
 
 @contextmanager
@@ -125,16 +152,15 @@ class InferenceService:
                 )
                 return cuvis_ai_pb2.InferenceResponse()
             # Held from before the inputs are read until the mappings are released,
-            # so a request that waits for its turn holds no device memory yet.
-            stack.enter_context(session.inference_lock)
-            # A request whose client left while it waited is not run.
-            is_active = getattr(context, "is_active", None)
-            if callable(is_active) and not is_active():
+            # so a request that waits for its turn holds no device memory yet. A
+            # request whose client left while it waited is not run.
+            if not _take_turn(session.inference_lock, context):
                 context.set_code(grpc.StatusCode.CANCELLED)
                 context.set_details(
                     "The client canceled the Inference request before its forward ran."
                 )
                 return cuvis_ai_pb2.InferenceResponse()
+            stack.callback(session.inference_lock.release)
             # copy_tensors=False yields zero-copy views into the input buffers; the
             # cube may be a read-only shared-memory mapping held open by `stack`.
             # Inputs are read-only: nodes must not mutate them in place, and no view
