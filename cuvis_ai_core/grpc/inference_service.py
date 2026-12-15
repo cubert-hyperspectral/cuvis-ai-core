@@ -99,8 +99,10 @@ class InferenceService:
 
         The forward runs in evaluation mode and without gradients; the module
         modes of the pipeline are as before when the call returns. Requests on one
-        server session run their forwards one after the other, so one request never
-        puts the modes back under another's forward. While a Train stream of the
+        server session run one after the other, from reading their inputs to building
+        their outputs, so one request never puts the modes back under another's
+        forward; a request whose client left while it waited answers ``CANCELLED``
+        and runs no forward. While a Train stream of the
         server session runs, the request is refused with ``FAILED_PRECONDITION``:
         the training switches the modes itself, and an inference that switched them
         too could leave validation in training mode.
@@ -120,6 +122,17 @@ class InferenceService:
                 context.set_details(
                     f"Server session {request.session_id} is training; send the "
                     "Inference request after the Train stream has ended."
+                )
+                return cuvis_ai_pb2.InferenceResponse()
+            # Held from before the inputs are read until the mappings are released,
+            # so a request that waits for its turn holds no device memory yet.
+            stack.enter_context(session.inference_lock)
+            # A request whose client left while it waited is not run.
+            is_active = getattr(context, "is_active", None)
+            if callable(is_active) and not is_active():
+                context.set_code(grpc.StatusCode.CANCELLED)
+                context.set_details(
+                    "The client canceled the Inference request before its forward ran."
                 )
                 return cuvis_ai_pb2.InferenceResponse()
             # copy_tensors=False yields zero-copy views into the input buffers; the
@@ -142,7 +155,7 @@ class InferenceService:
             # With an explicit output filter, ports the client did not ask for
             # are released during the forward; without one every port is kept.
             output_specs = set(request.output_specs)
-            with session.inference_lock, _evaluation_mode(pipeline):
+            with _evaluation_mode(pipeline):
                 outputs = pipeline.forward(
                     batch=batch,
                     stage=ExecutionStage.INFERENCE,

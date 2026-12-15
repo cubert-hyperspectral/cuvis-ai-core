@@ -272,17 +272,17 @@ class TrainingService:
 
         stop_event = session.stop_event
 
-        # A stop that landed before this stream opened still cancels it: the
-        # flag survives until the next SetTrainRunConfig, so a StopTrain
-        # issued between two trainer phases of one run (statistical done,
-        # gradient not yet started) terminates the later phase here instead
-        # of racing it.
-        if stop_event.is_set():
-            response = self._cancelled_response(
-                "Training run was cancelled; not starting this trainer phase"
+        # One Train stream at a time per server session. The stream holds the
+        # training gate from here to its end (given up in the finally below), so no
+        # inference lands between a fit and its post-fit steps. A refused stream
+        # touches nothing the running one uses: it reads no stop flag, sets no
+        # latest response and registers no termination callback.
+        if not session.training_gate.claim_stream():
+            context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+            context.set_details(
+                f"Server session {request.session_id} is already training; send the "
+                "Train request after the running Train stream has ended."
             )
-            session.latest_train_response = response
-            yield response
             return
 
         # Client-drop cancels: when the caller abandons the stream, the RPC
@@ -297,42 +297,43 @@ class TrainingService:
             if not stream_finished.is_set():
                 stop_event.set()
 
-        add_callback = getattr(context, "add_callback", None)
-        if callable(add_callback):
-            add_callback(_on_stream_terminated)
-
-        # Get data config - either from request or from session's experiment config
-        data_config_py: DataConfig | None = None
-
-        if request.HasField("data"):
-            # Use data config from request
-            data_config_py = DataConfig.from_proto(request.data)
-        elif session.data_config is not None:
-            # Use data config from session (loaded via RestoreTrainRun/SetTrainRunConfig)
-            data_config_py = session.data_config
-        else:
-            stream_finished.set()
-            context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
-            context.set_details(
-                "Training requires data config to be provided either in request or loaded via RestoreTrainRun"
-            )
-            return
-
-        # One Train stream at a time per server session. The stream holds the
-        # training gate from here to its end (given up in the finally below), so no
-        # inference lands between a fit and its post-fit steps. A refused stream
-        # marks itself finished first: its termination callback must not stop the
-        # stream that is running.
-        if not session.training_gate.claim_stream():
-            stream_finished.set()
-            context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
-            context.set_details(
-                f"Server session {request.session_id} is already training; send the "
-                "Train request after the running Train stream has ended."
-            )
-            return
-
         try:
+            # The claim waited for the Inference requests in flight. A client that
+            # left meanwhile ended the RPC, and grpc then adds no callback: the
+            # stream counts as dropped.
+            add_callback = getattr(context, "add_callback", None)
+            if callable(add_callback) and add_callback(_on_stream_terminated) is False:
+                _on_stream_terminated()
+
+            # A stop that landed before this stream opened still cancels it: the
+            # flag survives until the next SetTrainRunConfig, so a StopTrain
+            # issued between two trainer phases of one run (statistical done,
+            # gradient not yet started) terminates the later phase here instead
+            # of racing it.
+            if stop_event.is_set():
+                response = self._cancelled_response(
+                    "Training run was cancelled; not starting this trainer phase"
+                )
+                session.latest_train_response = response
+                yield response
+                return
+
+            # Get data config - either from request or from session's experiment config
+            data_config_py: DataConfig | None = None
+
+            if request.HasField("data"):
+                # Use data config from request
+                data_config_py = DataConfig.from_proto(request.data)
+            elif session.data_config is not None:
+                # Use data config from session (loaded via RestoreTrainRun/SetTrainRunConfig)
+                data_config_py = session.data_config
+            else:
+                context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+                context.set_details(
+                    "Training requires data config to be provided either in request or loaded via RestoreTrainRun"
+                )
+                return
+
             # A relative splits_path cannot be resolved on the wire Train path:
             # there is no trainrun file to anchor it. RestoreTrainRun resolves a
             # relative splits_path against the trainrun dir before it reaches the
@@ -476,8 +477,10 @@ class TrainingService:
                 context.set_details(f"Training failed: {str(exc)}")
             return
         finally:
-            session.training_gate.open_after_training()
+            # Finished before the gate opens: once it is open a new Train stream may
+            # claim it, and a client drop landing then must not stop that stream.
             stream_finished.set()
+            session.training_gate.open_after_training()
             # Best-effort VRAM trim after a run ends (complete, cancelled, or
             # failed). The pipeline itself stays resident until CloseSession.
             gc.collect()

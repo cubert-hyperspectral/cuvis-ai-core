@@ -175,9 +175,9 @@ class SessionState:
     training_gate: TrainingGate = field(
         default_factory=TrainingGate, repr=False, compare=False
     )
-    # Held for each Inference forward of this server session, so the forwards run
-    # one after the other and one request never puts the module modes back under
-    # another request's forward.
+    # Held by each Inference request of this server session from before it reads its
+    # inputs until it has built its outputs, so the requests run one after the other
+    # and one request never puts the module modes back under another's forward.
     inference_lock: threading.Lock = field(
         default_factory=threading.Lock, repr=False, compare=False
     )

@@ -259,6 +259,42 @@ class TestInferenceEvaluationMode:
         torch.testing.assert_close(self.block.norm.running_mean, before)
         assert all(module.training for module in self.block.modules())
 
+    def test_a_request_whose_client_left_runs_no_forward(self) -> None:
+        # The client went away while the request waited for another request's forward.
+        self.ctx.is_active.return_value = False
+
+        response = self.service.inference(
+            cuvis_ai_pb2.InferenceRequest(session_id=self.session_id), self.ctx
+        )
+
+        assert response == cuvis_ai_pb2.InferenceResponse()
+        self.ctx.set_code.assert_called_once_with(grpc.StatusCode.CANCELLED)
+        assert self.pipeline.seen_training is None
+        assert all(module.training for module in self.block.modules())
+
+    def test_a_waiting_request_moves_no_input_to_the_device(self) -> None:
+        # Until its turn comes, a request holds no device memory.
+        session = self.session_manager.get_session(self.session_id)
+        moved = threading.Event()
+        inner_move = self.pipeline.move_batch_to_device
+
+        def move(batch: dict) -> dict:
+            moved.set()
+            return inner_move(batch)
+
+        self.pipeline.move_batch_to_device = move
+        request = threading.Thread(target=self._infer)
+        session.inference_lock.acquire()
+        try:
+            request.start()
+            assert not moved.wait(timeout=0.2)
+        finally:
+            session.inference_lock.release()
+            request.join(timeout=10)
+
+        assert moved.is_set()
+        assert self.pipeline.seen_training == [False, False, False]
+
 
 class TestInferenceDuringTraining:
     """An Inference request is refused while the session's training run is active.
@@ -480,12 +516,12 @@ def test_a_second_train_stream_on_the_server_session_is_refused():
 
     second_ctx = _InMemoryContext()
     second = list(service.train(request, second_ctx))
-    for callback in second_ctx.callbacks:
-        callback()  # the refused call ends; that must not stop the first stream
 
     assert second == []
     assert second_ctx._code == grpc.StatusCode.FAILED_PRECONDITION
     assert "already training" in second_ctx._details
+    # The refused call leaves nothing behind that could stop the first stream.
+    assert second_ctx.callbacks == []
     assert not session.stop_event.is_set()
     assert session.latest_train_response is first_response
     rest = list(first)
@@ -508,3 +544,120 @@ def test_the_train_stream_holds_the_gate_from_its_first_response_to_its_last():
 
     assert held and all(held)
     assert not gate.training
+
+
+def test_a_train_request_while_a_dropped_streams_worker_runs_is_refused():
+    # The client dropped its stream, which set the stop flag, and the worker of that
+    # stream still trains. A retry is refused; it is not answered as a cancelled run.
+    manager = SessionManager()
+    session_id, service = _make_session(manager)
+    session = manager.get_session(session_id)
+    session.training_gate.close_for_training()  # the worker of the dropped stream
+    session.stop_event.set()
+    before = session.latest_train_response
+    ctx = _InMemoryContext()
+    try:
+        responses = list(
+            service.train(
+                _train_request(session_id, cuvis_ai_pb2.TRAINER_TYPE_STATISTICAL), ctx
+            )
+        )
+    finally:
+        session.training_gate.open_after_training()
+
+    assert responses == []
+    assert ctx._code == grpc.StatusCode.FAILED_PRECONDITION
+    assert "already training" in ctx._details
+    assert ctx.callbacks == []
+    assert session.latest_train_response is before
+
+
+def test_a_train_request_whose_data_config_cannot_be_read_is_refused():
+    manager = SessionManager()
+    session_id, service = _make_session(manager)
+    session = manager.get_session(session_id)
+    request = cuvis_ai_pb2.TrainRequest(
+        session_id=session_id,
+        trainer_type=cuvis_ai_pb2.TRAINER_TYPE_STATISTICAL,
+        data=cuvis_ai_pb2.DataConfig(),  # empty: its params are no JSON
+    )
+    ctx = _InMemoryContext()
+
+    assert list(service.train(request, ctx)) == []
+    for callback in ctx.callbacks:
+        callback()  # the call ends
+
+    assert ctx._code == grpc.StatusCode.INVALID_ARGUMENT
+    assert not session.stop_event.is_set()
+    assert not session.training_gate.training
+
+
+@pytest.mark.parametrize(
+    ("trainer_type", "training_config"),
+    [(99, True), (cuvis_ai_pb2.TRAINER_TYPE_GRADIENT, False)],
+    ids=["unknown trainer type", "gradient without a training config"],
+)
+def test_a_train_request_refused_after_its_claim_opens_the_gate(
+    trainer_type, training_config
+):
+    manager = SessionManager()
+    session_id, service = _make_session(manager)
+    session = manager.get_session(session_id)
+    if not training_config:
+        session.training_config = None
+    ctx = _InMemoryContext()
+
+    assert list(service.train(_train_request(session_id, trainer_type), ctx)) == []
+
+    assert ctx._code == grpc.StatusCode.INVALID_ARGUMENT
+    assert not session.training_gate.training
+
+
+def test_a_drop_as_the_stream_gives_up_the_gate_leaves_the_stop_flag_alone():
+    # From the moment the gate opens, a new Train stream may claim it; a client drop
+    # that lands then must not stop that stream.
+    manager = SessionManager()
+    session_id, service = _make_session(manager)
+    session = manager.get_session(session_id)
+    gate = session.training_gate
+    ctx = _InMemoryContext()
+    give_up = gate.open_after_training
+
+    def give_up_then_drop() -> None:
+        give_up()
+        if not gate.training:  # the stream's own hold, not one of its workers'
+            for callback in ctx.callbacks:
+                callback()
+
+    gate.open_after_training = give_up_then_drop
+    responses = list(
+        service.train(
+            _train_request(session_id, cuvis_ai_pb2.TRAINER_TYPE_STATISTICAL), ctx
+        )
+    )
+
+    assert responses[-1].status == cuvis_ai_pb2.TRAIN_STATUS_COMPLETE
+    assert not session.stop_event.is_set()
+
+
+def test_a_stream_whose_client_left_while_it_claimed_the_gate_does_not_train():
+    # The claim waits for the Inference requests in flight; the client may leave
+    # meanwhile, and then the RPC has ended before the callback could be added.
+    class _EndedContext(_InMemoryContext):
+        def add_callback(self, callback) -> bool:
+            return False
+
+    manager = SessionManager()
+    session_id, service = _make_session(manager)
+    session = manager.get_session(session_id)
+
+    responses = list(
+        service.train(
+            _train_request(session_id, cuvis_ai_pb2.TRAINER_TYPE_STATISTICAL),
+            _EndedContext(),
+        )
+    )
+
+    assert [r.status for r in responses] == [cuvis_ai_pb2.TRAIN_STATUS_CANCELLED]
+    assert session.stop_event.is_set()
+    assert not session.training_gate.training
