@@ -223,12 +223,12 @@ def evaluate_split(
     one, not even through state a node keeps outside torchmetrics. A node in
     ``metric_nodes`` without a ``metrics`` port adds nothing to the summary and is not
     reset: its ``reset()`` may clear what it learned. Per batch, each metric node's
-    ``metrics`` port (a list of
-    :class:`~cuvis_ai_schemas.execution.Metric`) contributes its non-pooled values to a
-    running mean; at the end each pooled object is reduced once by ``compute()``. Keys are
-    ``<node>/<metric>``, the names the gradient trainer logs; two nodes that report the
-    same name are told apart by the node name, two ports of one node are not. An empty
-    loader returns an empty summary with zero frames.
+    ``metrics`` port (a list of :class:`~cuvis_ai_schemas.execution.Metric`)
+    contributes its non-pooled values to a running mean; at the end each pooled object
+    is reduced once by ``compute()``. Keys are ``<node>/<metric>``, the names the
+    gradient trainer logs; two nodes that report the same name are told apart by the
+    node name, two ports of one node are not. An empty loader returns an empty summary
+    with zero frames.
     """
     for node in metric_nodes:
         reset = getattr(node, "reset", None)

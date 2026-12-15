@@ -102,10 +102,10 @@ class InferenceService:
         server session run one after the other, from reading their inputs to building
         their outputs, so one request never puts the modes back under another's
         forward; a request whose client left while it waited answers ``CANCELLED``
-        and runs no forward. While a Train stream of the
-        server session runs, the request is refused with ``FAILED_PRECONDITION``:
-        the training switches the modes itself, and an inference that switched them
-        too could leave validation in training mode.
+        and runs no forward. While a Train stream of the server session runs, the
+        request is refused with ``FAILED_PRECONDITION``: the training switches the
+        modes itself, and an inference that switched them too could leave validation
+        in training mode.
         """
         resolved = get_session_and_pipeline(
             self.session_manager, request.session_id, context
