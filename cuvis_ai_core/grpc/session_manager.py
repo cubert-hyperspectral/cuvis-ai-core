@@ -35,30 +35,34 @@ from .helpers import get_server_base_dir
 
 
 class TrainingGate:
-    """Keeps the Inference requests and the training runs of one session apart.
+    """Keeps the Inference requests and the training of one server session apart.
 
-    Both switch the modes of the same modules: an inference puts them in evaluation
-    mode for its forward and back afterwards, a run switches them for training and
-    validation. A run that starts closes the gate, waits for the requests already
-    through it, and opens it again when it ends; a request that finds the gate
-    closed is refused. Requests do not wait for each other.
+    Both switch the module modes of one pipeline: an inference puts the modules in
+    evaluation mode for its forward and back afterwards, a training switches them
+    for training and validation. A server session runs one Train stream at a time:
+    the stream claims the gate with :meth:`claim_stream` and holds it to its end,
+    and each of its worker threads holds it from before the thread starts until it
+    ends. Every holder waits for the requests already through the gate, and the
+    gate opens only once no holder is left, so the worker of a dropped stream keeps
+    it closed and a new Train stream is refused meanwhile. A request that finds the
+    gate closed is refused.
     """
 
     def __init__(self) -> None:
         self._condition = threading.Condition()
         self._requests = 0
-        self._training = False
+        self._holders = 0
 
     @property
     def training(self) -> bool:
         """Whether a training run holds the gate."""
-        return self._training
+        return self._holders > 0
 
     @contextmanager
     def inference(self) -> Generator[bool, None, None]:
         """Pass one request through; yields ``False`` when a run holds the gate."""
         with self._condition:
-            admitted = not self._training
+            admitted = self._holders == 0
             if admitted:
                 self._requests += 1
         try:
@@ -69,16 +73,31 @@ class TrainingGate:
                     self._requests -= 1
                     self._condition.notify_all()
 
-    def close_for_training(self) -> None:
-        """Refuse new requests, then wait until the requests in flight are done."""
+    def claim_stream(self) -> bool:
+        """Hold the gate for one Train stream; ``False`` while a run still holds it.
+
+        A server session runs one Train stream at a time: a stream that finds the
+        gate held, by another stream or by the worker of a dropped one, is not
+        admitted. A claimed stream waits for the requests in flight like any holder
+        and gives its hold up with :meth:`open_after_training`.
+        """
         with self._condition:
-            self._training = True
+            if self._holders:
+                return False
+            self._holders += 1
+            self._condition.wait_for(lambda: self._requests == 0)
+            return True
+
+    def close_for_training(self) -> None:
+        """Hold the gate: refuse new requests, then wait for those in flight."""
+        with self._condition:
+            self._holders += 1
             self._condition.wait_for(lambda: self._requests == 0)
 
     def open_after_training(self) -> None:
-        """Let requests through again."""
+        """Give up one hold; requests pass again once no holder is left."""
         with self._condition:
-            self._training = False
+            self._holders -= 1
 
 
 class ChildStillRunning(RuntimeError):
@@ -149,11 +168,18 @@ class SessionState:
     # boundary), never at Train-stream entry, so a stop issued between trainer
     # phases still cancels the not-yet-started phase of the same run.
     stop_event: threading.Event = field(default_factory=threading.Event)
-    # Closed while a training run of this session is on its worker thread (every
-    # trainer type and the post-fit steps), opened when that thread ends, also
-    # after a failure or a dropped stream. Inference is refused while it is closed.
+    # Held from the claim of a Train stream of this server session (every trainer
+    # type, the post-fit steps included) to its end, and while a worker thread of
+    # the stream is alive, also after a failure or a dropped stream. Inference and
+    # a second Train stream are refused while it is held.
     training_gate: TrainingGate = field(
         default_factory=TrainingGate, repr=False, compare=False
+    )
+    # Held for each Inference forward of this server session, so the forwards run
+    # one after the other and one request never puts the module modes back under
+    # another request's forward.
+    inference_lock: threading.Lock = field(
+        default_factory=threading.Lock, repr=False, compare=False
     )
     # Last TrainResponse yielded on this session's Train stream; what
     # GetTrainStatus reports.

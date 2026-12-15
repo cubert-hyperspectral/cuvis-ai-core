@@ -318,6 +318,20 @@ class TrainingService:
             )
             return
 
+        # One Train stream at a time per server session. The stream holds the
+        # training gate from here to its end (given up in the finally below), so no
+        # inference lands between a fit and its post-fit steps. A refused stream
+        # marks itself finished first: its termination callback must not stop the
+        # stream that is running.
+        if not session.training_gate.claim_stream():
+            stream_finished.set()
+            context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+            context.set_details(
+                f"Server session {request.session_id} is already training; send the "
+                "Train request after the running Train stream has ended."
+            )
+            return
+
         try:
             # A relative splits_path cannot be resolved on the wire Train path:
             # there is no trainrun file to anchor it. RestoreTrainRun resolves a
@@ -462,6 +476,7 @@ class TrainingService:
                 context.set_details(f"Training failed: {str(exc)}")
             return
         finally:
+            session.training_gate.open_after_training()
             stream_finished.set()
             # Best-effort VRAM trim after a run ends (complete, cancelled, or
             # failed). The pipeline itself stays resident until CloseSession.
@@ -1060,9 +1075,9 @@ class TrainingService:
     ) -> Iterator[cuvis_ai_pb2.TrainResponse]:
         """Run ``run`` on a worker thread and yield the queued responses while it runs.
 
-        The session's ``gate`` closes before the thread starts, once the Inference
-        requests in flight are done, and opens when the thread ends, also after a
-        failure and when the stream is dropped; requests that arrive meanwhile are
+        The worker holds the session's ``gate`` from before the thread starts, once
+        the Inference requests in flight are done, until the thread ends, also after
+        a failure and when the stream is dropped; requests that arrive meanwhile are
         refused, so no inference switches module modes under the run.
         When the thread is done the drain empties the queue, then the run's
         outcome is decided (``_run_outcome``): an error is raised as is, a

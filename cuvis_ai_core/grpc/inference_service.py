@@ -29,7 +29,9 @@ def _modules_in_training_mode(
 
     An explicit walk over the child tables instead of ``nn.Module.modules()``: this
     runs before every inference request, and the walk costs a fraction per module.
-    A module shared by several parents is visited once, as ``modules()`` does.
+    A module shared by several parents is visited once, as ``modules()`` does. A
+    module without the flag, such as one ``torch.jit.freeze()`` made, is frozen in
+    evaluation mode and is not listed.
     """
     found: list[torch.nn.Module] = []
     seen: set[int] = set()
@@ -39,7 +41,7 @@ def _modules_in_training_mode(
         if module is None or id(module) in seen:
             continue
         seen.add(id(module))
-        if module.training:
+        if getattr(module, "training", False):
             found.append(module)
         stack.extend(module._modules.values())
     return found
@@ -95,11 +97,13 @@ class InferenceService:
     ) -> cuvis_ai_pb2.InferenceResponse:
         """Run a forward pass for the requested session.
 
-        The forward runs in evaluation mode and without gradients; the modes of
-        the pipeline's modules are as before when the call returns. While the
-        session's training run is active the request is refused with
-        ``FAILED_PRECONDITION``: the run switches the modes itself, and an
-        inference that switched them too could leave validation in training mode.
+        The forward runs in evaluation mode and without gradients; the module
+        modes of the pipeline are as before when the call returns. Requests on one
+        server session run their forwards one after the other, so one request never
+        puts the modes back under another's forward. While a Train stream of the
+        server session runs, the request is refused with ``FAILED_PRECONDITION``:
+        the training switches the modes itself, and an inference that switched them
+        too could leave validation in training mode.
         """
         resolved = get_session_and_pipeline(
             self.session_manager, request.session_id, context
@@ -114,8 +118,8 @@ class InferenceService:
             if not stack.enter_context(session.training_gate.inference()):
                 context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
                 context.set_details(
-                    f"Session {request.session_id} is training; send the Inference "
-                    "request after the Train stream has ended."
+                    f"Server session {request.session_id} is training; send the "
+                    "Inference request after the Train stream has ended."
                 )
                 return cuvis_ai_pb2.InferenceResponse()
             # copy_tensors=False yields zero-copy views into the input buffers; the
@@ -138,7 +142,7 @@ class InferenceService:
             # With an explicit output filter, ports the client did not ask for
             # are released during the forward; without one every port is kept.
             output_specs = set(request.output_specs)
-            with _evaluation_mode(pipeline):
+            with session.inference_lock, _evaluation_mode(pipeline):
                 outputs = pipeline.forward(
                     batch=batch,
                     stage=ExecutionStage.INFERENCE,

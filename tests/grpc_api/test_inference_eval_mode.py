@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import queue
 import threading
+import time
 from unittest.mock import Mock
 
 import grpc
@@ -24,6 +25,11 @@ from cuvis_ai_core.grpc.inference_service import (
 from cuvis_ai_core.grpc.session_manager import SessionManager
 from cuvis_ai_core.grpc.training_service import TrainingService
 from cuvis_ai_core.grpc.v1 import cuvis_ai_pb2
+from tests.grpc_api.test_train_cancellation import (
+    _InMemoryContext,
+    _make_session,
+    _train_request,
+)
 
 
 class _NormBlock(nn.Module):
@@ -79,6 +85,25 @@ class _ScriptedPipeline:
 
     def forward(self, **_kwargs) -> dict[str, torch.Tensor]:
         self.seen_compiled_training = self.norm._c.getattr("training")
+        return {"out": self.norm(self.frames)}
+
+
+class _FrozenPipeline:
+    """A pipeline whose only module is a frozen TorchScript BatchNorm.
+
+    ``torch.jit.freeze()`` drops the module's training flag; the module stays in
+    evaluation mode for good.
+    """
+
+    def __init__(self, frames: torch.Tensor) -> None:
+        self.norm = torch.jit.freeze(torch.jit.script(nn.BatchNorm1d(2).eval()))
+        self.torch_layers = nn.ModuleList([self.norm])
+        self.frames = frames
+
+    def move_batch_to_device(self, batch: dict) -> dict:
+        return batch
+
+    def forward(self, **_kwargs) -> dict[str, torch.Tensor]:
         return {"out": self.norm(self.frames)}
 
 
@@ -185,6 +210,54 @@ class TestInferenceEvaluationMode:
         torch.testing.assert_close(pipeline.norm.running_mean, before)
         assert pipeline.norm._c.getattr("training") is True
         assert pipeline.norm.training is True
+
+    def test_a_frozen_scripted_submodule_is_left_alone(self) -> None:
+        pipeline = _FrozenPipeline(_frames(4))
+        self.session_manager.get_session(self.session_id).pipeline = pipeline
+        out = self._infer()
+        self.ctx.set_code.assert_not_called()
+        torch.testing.assert_close(out, pipeline.norm(pipeline.frames))
+
+    def test_overlapping_requests_on_one_session_run_one_after_the_other(self) -> None:
+        # Request A leaves before request B is done. Had B's forward run beside A's,
+        # A would have put training mode back under it.
+        a_in_forward = threading.Event()
+        b_in_forward = threading.Event()
+        a_done = threading.Event()
+        seen: dict[str, bool] = {}
+        inner_forward = self.pipeline.forward
+
+        def forward(**kwargs):
+            if threading.current_thread().name == "A":
+                a_in_forward.set()
+                # Long enough for B to reach its forward, if it may run beside A's.
+                b_in_forward.wait(timeout=0.5)
+            else:
+                b_in_forward.set()
+                a_done.wait(timeout=10)
+                seen["B"] = self.block.norm.training
+            return inner_forward(**kwargs)
+
+        def request(name: str) -> None:
+            self.service.inference(
+                cuvis_ai_pb2.InferenceRequest(session_id=self.session_id), Mock()
+            )
+            if name == "A":
+                a_done.set()
+
+        self.pipeline.forward = forward
+        before = self.block.norm.running_mean.clone()
+        a = threading.Thread(target=request, args=("A",), name="A")
+        b = threading.Thread(target=request, args=("B",), name="B")
+        a.start()
+        assert a_in_forward.wait(timeout=10)
+        b.start()
+        a.join(timeout=10)
+        b.join(timeout=10)
+
+        assert seen == {"B": False}
+        torch.testing.assert_close(self.block.norm.running_mean, before)
+        assert all(module.training for module in self.block.modules())
 
 
 class TestInferenceDuringTraining:
@@ -305,3 +378,133 @@ class TestInferenceDuringTraining:
                 )
             )
         assert not self.session.training_gate.training
+
+    def test_a_worker_that_cannot_start_opens_the_gate(self, monkeypatch) -> None:
+        class _NoStart(threading.Thread):
+            def start(self) -> None:
+                raise RuntimeError("can't start new thread")
+
+        monkeypatch.setattr(threading, "Thread", _NoStart)
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            list(
+                TrainingService._drain_worker(
+                    lambda: None,
+                    queue.Queue(),
+                    self.session.stop_event,
+                    self.session.training_gate,
+                )
+            )
+        assert not self.session.training_gate.training
+
+    def test_a_second_training_run_keeps_the_gate_closed(self) -> None:
+        gate = self.session.training_gate
+        gate.close_for_training()
+        gate.close_for_training()
+        gate.open_after_training()  # the first run ends, the second still runs
+        try:
+            self.service.inference(self._request(), self.ctx)
+        finally:
+            gate.open_after_training()
+
+        self.ctx.set_code.assert_called_once_with(grpc.StatusCode.FAILED_PRECONDITION)
+        assert self.pipeline.seen_training is None
+        assert not gate.training
+
+    def test_a_claimed_stream_keeps_the_gate_closed_between_its_runs(self) -> None:
+        # A statistical Train stream drains the fit, then the post-fit steps.
+        gate = self.session.training_gate
+        assert gate.claim_stream()
+        try:
+            list(
+                TrainingService._drain_worker(
+                    lambda: None, queue.Queue(), self.session.stop_event, gate
+                )
+            )
+            self.service.inference(self._request(), self.ctx)
+            list(
+                TrainingService._drain_worker(
+                    lambda: None, queue.Queue(), self.session.stop_event, gate
+                )
+            )
+        finally:
+            gate.open_after_training()
+
+        self.ctx.set_code.assert_called_once_with(grpc.StatusCode.FAILED_PRECONDITION)
+        assert self.pipeline.seen_training is None
+        assert not gate.training
+
+    def test_a_stream_is_not_claimed_while_a_worker_holds_the_gate(self) -> None:
+        # The worker of a dropped stream may still train; a new stream must wait.
+        gate = self.session.training_gate
+        gate.close_for_training()
+        try:
+            assert not gate.claim_stream()
+        finally:
+            gate.open_after_training()
+        assert gate.claim_stream()
+        gate.open_after_training()
+        assert not gate.training
+
+    def test_a_dropped_stream_keeps_the_gate_closed_until_its_worker_ends(self) -> None:
+        gate = self.session.training_gate
+        progress: queue.Queue = queue.Queue()
+        release = threading.Event()
+
+        def run() -> None:
+            progress.put(cuvis_ai_pb2.TrainResponse())
+            release.wait(timeout=10)
+
+        assert gate.claim_stream()
+        drain = TrainingService._drain_worker(
+            run, progress, self.session.stop_event, gate
+        )
+        next(drain)
+        drain.close()  # the client dropped the stream; the worker still runs
+        gate.open_after_training()  # the stream's own hold ends with the stream
+        assert gate.training
+
+        release.set()
+        deadline = time.monotonic() + 10
+        while gate.training and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not gate.training
+
+
+def test_a_second_train_stream_on_the_server_session_is_refused():
+    manager = SessionManager()
+    session_id, service = _make_session(manager)
+    session = manager.get_session(session_id)
+    request = _train_request(session_id, cuvis_ai_pb2.TRAINER_TYPE_STATISTICAL)
+    first = service.train(request, _InMemoryContext())
+    first_response = next(first)
+
+    second_ctx = _InMemoryContext()
+    second = list(service.train(request, second_ctx))
+    for callback in second_ctx.callbacks:
+        callback()  # the refused call ends; that must not stop the first stream
+
+    assert second == []
+    assert second_ctx._code == grpc.StatusCode.FAILED_PRECONDITION
+    assert "already training" in second_ctx._details
+    assert not session.stop_event.is_set()
+    assert session.latest_train_response is first_response
+    rest = list(first)
+    assert rest[-1].status == cuvis_ai_pb2.TRAIN_STATUS_COMPLETE
+    assert not session.training_gate.training
+
+
+def test_the_train_stream_holds_the_gate_from_its_first_response_to_its_last():
+    manager = SessionManager()
+    session_id, service = _make_session(manager)
+    gate = manager.get_session(session_id).training_gate
+
+    held = [
+        gate.training
+        for _ in service.train(
+            _train_request(session_id, cuvis_ai_pb2.TRAINER_TYPE_STATISTICAL),
+            _InMemoryContext(),
+        )
+    ]
+
+    assert held and all(held)
+    assert not gate.training
