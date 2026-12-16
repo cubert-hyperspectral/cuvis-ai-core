@@ -111,7 +111,7 @@ def test_an_unknown_name_is_refused(plugins_dir, service):
 
 
 def test_a_local_manifest_as_cuvisnext_sends_it_is_registered(plugins_dir, service):
-    # CuvisNEXT makes a relative path absolute against the manifest folder, with '/', and
+    # CUVIS.NEXT makes a relative path absolute against the manifest folder, with '/', and
     # turns a bare capability name into a {class_name: ...} entry.
     sent_path = (plugins_dir.parent / "local_src").resolve().as_posix()
     response, context, registered = _load(

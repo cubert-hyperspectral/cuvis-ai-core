@@ -26,7 +26,7 @@ _STAGE_PROTO_TO_STR: dict[int, str] = {v: k for k, v in _STAGE_STR_TO_PROTO.item
 
 
 class ProfilingService:
-    """Runtime profiling operations for Cuvis AI pipelines."""
+    """Runtime profiling operations for CUVIS.AI pipelines."""
 
     def __init__(self, session_manager: SessionManager) -> None:
         self.session_manager = session_manager

@@ -875,6 +875,135 @@ def test_forward_inference_live_child_error_skips_dead_child_probe(monkeypatch):
     assert process.wait_calls == 0
 
 
+class _ChildCall:
+    """A child call in flight, as ``future()`` on a real channel returns it."""
+
+    def __init__(self, response, *, on_wait=None) -> None:
+        self.response = response
+        self.on_wait = on_wait
+        self.cancelled = False
+
+    def cancel(self) -> bool:
+        self.cancelled = True
+        return True
+
+    def result(self, timeout=None):
+        if self.on_wait is not None:
+            self.on_wait()
+        if self.cancelled:
+            raise grpc.FutureCancelledError()
+        return self.response
+
+
+class _ChannelMethod(grpc.UnaryUnaryMultiCallable):
+    """A stub method on a real channel: it can also start a call it can cancel."""
+
+    def __init__(self, call: _ChildCall) -> None:
+        self.call = call
+        self.timeouts: list[float | None] = []
+        self.blocking_calls = 0
+
+    def __call__(self, request, timeout=None, **_kwargs):
+        self.blocking_calls += 1
+        return self.call.response
+
+    def with_call(self, request, timeout=None, **_kwargs):
+        raise AssertionError("the bridge does not use with_call")
+
+    def future(self, request, timeout=None, **_kwargs):
+        self.timeouts.append(timeout)
+        return self.call
+
+
+class _ParentContext(_InMemoryContext):
+    """The parent's servicer context: the client's deadline and its departure."""
+
+    def __init__(self, *, remaining: float | None = None, ended: bool = False):
+        super().__init__()
+        self.remaining = remaining
+        self.ended = ended
+
+    def time_remaining(self) -> float | None:
+        return self.remaining
+
+    def add_callback(self, callback) -> bool:
+        # grpc adds no callback once the RPC has ended.
+        return False if self.ended else super().add_callback(callback)
+
+    def leave(self) -> None:
+        """The client goes away, and grpc runs the termination callbacks."""
+        for callback in self.callbacks:
+            callback()
+
+
+def _forward_inference_over_a_channel(ctx, call: _ChildCall) -> tuple:
+    sm = SessionManager()
+    sid = sm.create_session()
+    method = _ChannelMethod(call)
+    _attach_fake_child(sm, sid).stub.return_value.Inference = method
+    resp = orchestrator_bridge.forward_inference(
+        sm, cuvis_ai_pb2.InferenceRequest(session_id=sid), ctx
+    )
+    return resp, method
+
+
+def test_forward_inference_gives_the_child_the_time_its_client_has_left():
+    ctx = _ParentContext(remaining=2.5)
+    answer = cuvis_ai_pb2.InferenceResponse(metrics={"score": 1.0})
+
+    resp, method = _forward_inference_over_a_channel(ctx, _ChildCall(answer))
+
+    assert resp == answer
+    assert method.timeouts == [2.5]
+    assert method.blocking_calls == 0
+    assert ctx.code() is None
+
+
+@pytest.mark.parametrize(
+    "remaining",
+    [
+        None,
+        # What grpcio 1.76 answers for a call without a deadline: the seconds until
+        # 2**63 s after the epoch. As a timeout it fails the call at once.
+        2.0**63 - 1.8e9,
+    ],
+)
+def test_forward_inference_gives_the_child_no_deadline_when_its_client_set_none(
+    remaining,
+):
+    ctx = _ParentContext(remaining=remaining)
+    answer = cuvis_ai_pb2.InferenceResponse(metrics={"score": 1.0})
+
+    resp, method = _forward_inference_over_a_channel(ctx, _ChildCall(answer))
+
+    assert resp == answer
+    assert method.timeouts == [None]
+
+
+def test_forward_inference_cancels_the_child_call_when_its_client_leaves():
+    ctx = _ParentContext()
+    call = _ChildCall(
+        cuvis_ai_pb2.InferenceResponse(metrics={"score": 1.0}), on_wait=ctx.leave
+    )
+
+    resp, _ = _forward_inference_over_a_channel(ctx, call)
+
+    assert call.cancelled
+    assert resp == cuvis_ai_pb2.InferenceResponse()
+    assert ctx.code() is grpc.StatusCode.CANCELLED
+
+
+def test_forward_inference_cancels_the_child_call_when_its_client_already_left():
+    ctx = _ParentContext(ended=True)
+    call = _ChildCall(cuvis_ai_pb2.InferenceResponse(metrics={"score": 1.0}))
+
+    resp, _ = _forward_inference_over_a_channel(ctx, call)
+
+    assert call.cancelled
+    assert resp == cuvis_ai_pb2.InferenceResponse()
+    assert ctx.code() is grpc.StatusCode.CANCELLED
+
+
 def _make_child_dead(handle, tmp_path, *, exit_code=9):
     """Flip an attached fake child into the 'process exited' state."""
     stderr = tmp_path / "child.stderr.log"

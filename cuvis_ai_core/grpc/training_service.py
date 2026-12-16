@@ -54,7 +54,7 @@ from .error_handling import (
     get_session_or_error,
     grpc_handler,
 )
-from .session_manager import SessionManager, SessionState
+from .session_manager import SessionManager, SessionState, TrainingGate
 from .v1 import cuvis_ai_pb2
 
 if TYPE_CHECKING:  # pragma: no cover - for type hints only
@@ -272,17 +272,17 @@ class TrainingService:
 
         stop_event = session.stop_event
 
-        # A stop that landed before this stream opened still cancels it: the
-        # flag survives until the next SetTrainRunConfig, so a StopTrain
-        # issued between two trainer phases of one run (statistical done,
-        # gradient not yet started) terminates the later phase here instead
-        # of racing it.
-        if stop_event.is_set():
-            response = self._cancelled_response(
-                "Training run was cancelled; not starting this trainer phase"
+        # One Train stream at a time per server session. The stream holds the
+        # training gate from here to its end (given up in the finally below), so no
+        # inference lands between a fit and its post-fit steps. A refused stream
+        # touches nothing the running one uses: it reads no stop flag, sets no
+        # latest response and registers no termination callback.
+        if not session.training_gate.claim_stream():
+            context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+            context.set_details(
+                f"Server session {request.session_id} is already training; send the "
+                "Train request after the running Train stream has ended."
             )
-            session.latest_train_response = response
-            yield response
             return
 
         # Client-drop cancels: when the caller abandons the stream, the RPC
@@ -297,28 +297,43 @@ class TrainingService:
             if not stream_finished.is_set():
                 stop_event.set()
 
-        add_callback = getattr(context, "add_callback", None)
-        if callable(add_callback):
-            add_callback(_on_stream_terminated)
-
-        # Get data config - either from request or from session's experiment config
-        data_config_py: DataConfig | None = None
-
-        if request.HasField("data"):
-            # Use data config from request
-            data_config_py = DataConfig.from_proto(request.data)
-        elif session.data_config is not None:
-            # Use data config from session (loaded via RestoreTrainRun/SetTrainRunConfig)
-            data_config_py = session.data_config
-        else:
-            stream_finished.set()
-            context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
-            context.set_details(
-                "Training requires data config to be provided either in request or loaded via RestoreTrainRun"
-            )
-            return
-
         try:
+            # The claim waited for the Inference requests in flight. A client that
+            # left meanwhile ended the RPC, and grpc then adds no callback: the
+            # stream counts as dropped.
+            add_callback = getattr(context, "add_callback", None)
+            if callable(add_callback) and add_callback(_on_stream_terminated) is False:
+                _on_stream_terminated()
+
+            # A stop that landed before this stream opened still cancels it: the
+            # flag survives until the next SetTrainRunConfig, so a StopTrain
+            # issued between two trainer phases of one run (statistical done,
+            # gradient not yet started) terminates the later phase here instead
+            # of racing it.
+            if stop_event.is_set():
+                response = self._cancelled_response(
+                    "Training run was cancelled; not starting this trainer phase"
+                )
+                session.latest_train_response = response
+                yield response
+                return
+
+            # Get data config - either from request or from session's experiment config
+            data_config_py: DataConfig | None = None
+
+            if request.HasField("data"):
+                # Use data config from request
+                data_config_py = DataConfig.from_proto(request.data)
+            elif session.data_config is not None:
+                # Use data config from session (loaded via RestoreTrainRun/SetTrainRunConfig)
+                data_config_py = session.data_config
+            else:
+                context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+                context.set_details(
+                    "Training requires data config to be provided either in request or loaded via RestoreTrainRun"
+                )
+                return
+
             # A relative splits_path cannot be resolved on the wire Train path:
             # there is no trainrun file to anchor it. RestoreTrainRun resolves a
             # relative splits_path against the trainrun dir before it reaches the
@@ -462,7 +477,10 @@ class TrainingService:
                 context.set_details(f"Training failed: {str(exc)}")
             return
         finally:
+            # Finished before the gate opens: once it is open a new Train stream may
+            # claim it, and a client drop landing then must not stop that stream.
             stream_finished.set()
+            session.training_gate.open_after_training()
             # Best-effort VRAM trim after a run ends (complete, cancelled, or
             # failed). The pipeline itself stays resident until CloseSession.
             gc.collect()
@@ -781,7 +799,9 @@ class TrainingService:
         # worker thread, so each node's start, batches and end reach the stream
         # while it runs. A StopTrain raises TrainingCancelled inside the fit;
         # the drain re-raises it and train() maps it to the CANCELLED response.
-        yield from self._drain_worker(trainer.fit, progress_queue, session.stop_event)
+        yield from self._drain_worker(
+            trainer.fit, progress_queue, session.stop_event, session.training_gate
+        )
         session.trainer = trainer
         session.weights_source = "fit"
 
@@ -886,7 +906,9 @@ class TrainingService:
         )
         session.trainer = trainer
 
-        yield from self._drain_worker(trainer.fit, progress_queue, session.stop_event)
+        yield from self._drain_worker(
+            trainer.fit, progress_queue, session.stop_event, session.training_gate
+        )
         session.weights_source = "fit"
 
         result = post_fit.result
@@ -1035,7 +1057,9 @@ class TrainingService:
             """The steps, on the worker thread."""
             results.append(post_fit.run(session.pipeline, datamodule, restore=restore))
 
-        yield from self._drain_worker(_run, progress_queue, session.stop_event)
+        yield from self._drain_worker(
+            _run, progress_queue, session.stop_event, session.training_gate
+        )
         outcome = (
             results[0].calibration
             if results
@@ -1050,9 +1074,14 @@ class TrainingService:
         run: Callable[[], object],
         progress_queue: "queue.Queue[cuvis_ai_pb2.TrainResponse]",
         stop_event: threading.Event,
+        gate: TrainingGate,
     ) -> Iterator[cuvis_ai_pb2.TrainResponse]:
         """Run ``run`` on a worker thread and yield the queued responses while it runs.
 
+        The worker holds the session's ``gate`` from before the thread starts, once
+        the Inference requests in flight are done, until the thread ends, also after
+        a failure and when the stream is dropped; requests that arrive meanwhile are
+        refused, so no inference switches module modes under the run.
         When the thread is done the drain empties the queue, then the run's
         outcome is decided (``_run_outcome``): an error is raised as is, a
         requested stop as :class:`TrainingCancelled`.
@@ -1075,10 +1104,16 @@ class TrainingService:
                 # precedence over the error.
                 stop_set_at_failure = stop_event.is_set()
             finally:
+                gate.open_after_training()
                 complete.set()
 
+        gate.close_for_training()
         thread = threading.Thread(target=_target, daemon=True)
-        thread.start()
+        try:
+            thread.start()
+        except BaseException:
+            gate.open_after_training()
+            raise
 
         while not complete.is_set() or not progress_queue.empty():
             try:

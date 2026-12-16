@@ -81,6 +81,64 @@ class _Metrics(Node):
         return {"auroc": self.auroc}
 
 
+class _CountingMetrics(Node):
+    """A metric node with state of its own: a running frame count outside torchmetrics.
+
+    It reports the count per batch, so a count left over from an earlier pass shows
+    up in the reported values.
+    """
+
+    INPUT_SPECS = {"scores": _VEC, "targets": _VEC}
+    OUTPUT_SPECS = {"metrics": PortSpec(dtype=list, shape=())}
+    EXECUTION_STAGES = {ExecutionStage.VAL, ExecutionStage.TEST}
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.frames_seen = 0
+        self.calls: list[str] = []
+
+    def reset(self) -> None:
+        """Forget the count."""
+        self.calls.append("reset")
+        self.frames_seen = 0
+
+    def forward(self, scores, targets, context, **_):
+        """Add the batch's frames and report the running count."""
+        self.calls.append("forward")
+        self.frames_seen += scores.shape[0]
+        return {
+            "metrics": [
+                Metric(
+                    name="frames_seen",
+                    value=float(self.frames_seen),
+                    stage=context.stage,
+                    epoch=context.epoch,
+                )
+            ]
+        }
+
+
+class _FittedSource(_Source):
+    """A source whose ``reset()`` would wipe what it learned, like RXGlobal's."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.wiped = False
+
+    def reset(self) -> None:
+        """Forget the fitted state."""
+        self.wiped = True
+
+
+def _counting_pipeline() -> tuple[CuvisPipeline, _FittedSource, _CountingMetrics]:
+    pipe = CuvisPipeline("eval_counting")
+    src = _FittedSource(name="src")
+    met = _CountingMetrics(name="met")
+    pipe.connect(src.outputs.scores, met.inputs.scores)
+    pipe.connect(src.outputs.targets, met.inputs.targets)
+    return pipe, src, met
+
+
 def _pipeline() -> tuple[CuvisPipeline, _Metrics]:
     pipe = CuvisPipeline("eval_test")
     src = _Source(name="src")
@@ -169,6 +227,49 @@ def test_evaluate_split_resets_pooled_metrics_before_the_pass():
     )
 
     assert summary.metrics["met/auroc"] == pytest.approx(1.0)
+
+
+def test_evaluate_split_reports_the_same_values_from_two_passes_over_one_loader():
+    pipe, _, met = _counting_pipeline()
+
+    first = evaluate_split(
+        pipe, _batches(), stage=ExecutionStage.VAL, metric_nodes=[met]
+    )
+    second = evaluate_split(
+        pipe, _batches(), stage=ExecutionStage.VAL, metric_nodes=[met]
+    )
+
+    assert first.metrics["met/frames_seen"] == pytest.approx((2 + 4 + 5) / 3)
+    assert second.metrics == first.metrics
+
+
+def test_a_pass_without_batches_keeps_nothing_from_the_pass_before():
+    pipe, _, met = _counting_pipeline()
+    evaluate_split(pipe, _batches(), stage=ExecutionStage.TEST, metric_nodes=[met])
+
+    empty = evaluate_split(pipe, [], stage=ExecutionStage.TEST, metric_nodes=[met])
+
+    assert empty.frames == 0
+    assert met.frames_seen == 0
+
+
+def test_evaluate_split_resets_a_metric_node_once_before_the_first_batch():
+    pipe, _, met = _counting_pipeline()
+
+    evaluate_split(pipe, _batches(), stage=ExecutionStage.VAL, metric_nodes=[met])
+
+    assert met.calls == ["reset", "forward", "forward", "forward"]
+
+
+def test_evaluate_split_leaves_a_listed_node_without_a_metrics_port_alone():
+    # Trainrun metric_nodes are names core does not check; a node that reports no
+    # metrics adds nothing to the summary, and its reset() may wipe fitted state.
+    pipe, src, met = _counting_pipeline()
+
+    evaluate_split(pipe, _batches(), stage=ExecutionStage.VAL, metric_nodes=[src, met])
+
+    assert src.wiped is False
+    assert met.calls[0] == "reset"
 
 
 def test_evaluate_split_reports_progress_and_handles_an_empty_loader():
