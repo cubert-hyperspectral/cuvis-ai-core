@@ -576,8 +576,11 @@ class PublicDatasets:
             stale = sorted(p for p in previous_files if os.path.normcase(p) not in now)
             if prune_stale:
                 for rel in stale:
-                    (target / rel).unlink(missing_ok=True)
-                stale = []
+                    old = target / rel
+                    # Behind a link it is not in this folder: kept, and named as stale.
+                    if old.resolve() == target.resolve() / rel:
+                        old.unlink(missing_ok=True)
+                stale = [rel for rel in stale if (target / rel).is_file()]
             cls._write_marker(
                 target,
                 {

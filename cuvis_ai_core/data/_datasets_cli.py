@@ -232,7 +232,7 @@ def build_cli() -> click.Group:
     @_data_dir_option
     @_json_option
     def remove(names: tuple[str, ...], data_dir: Path, as_json: bool) -> None:
-        """Delete downloaded datasets (only folders carrying a Cubert marker)."""
+        """Delete downloaded datasets (only folders whose marker names the dataset)."""
         removed: list[dict[str, Any]] = []
         try:
             for name in names:

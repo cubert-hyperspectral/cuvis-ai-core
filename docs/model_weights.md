@@ -237,8 +237,8 @@ are unpacked there. The files move into place only when all of that went well, s
 before that leaves the present files alone. An archive and its contents need their space at the same
 time; the archive is deleted at the end. An archive is refused when an entry leads out of the dataset
 folder, is a link or has a name that Windows does not allow, when two files have one name (Windows
-ignores case) or when it holds more than pinned. Nothing is written through a link in the
-dataset folder. Progress events count bytes.
+ignores case) or when it holds more than pinned. Empty folders of an archive are not created. Nothing
+is written or deleted through a link in the dataset folder. Progress events count bytes.
 
 The marker holds `dataset`, `origin`, `license` and `citation` in place of `repo_id`; its `revision`
 is a hash over the pins, so a changed pin reads as `outdated`.

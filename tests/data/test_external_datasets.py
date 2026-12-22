@@ -184,7 +184,8 @@ def registry_problems(specs) -> list[str]:
         for file in spec.files:
             parts = file.path.split("/")
             if file.path != "." and (
-                ":" in file.path or any(not p or p[-1] in ". " for p in parts)
+                set(file.path) & set(":\\")
+                or any(not p or p[-1] in ". " for p in parts)
             ):
                 problems.append(f"{spec.name}: path not relative: {file.path}")
             if file.path.casefold().startswith((MARKER_NAME, ".download")):
@@ -212,6 +213,8 @@ def test_the_rules_find_a_bad_row():
     assert registry_problems([alias_taken]) == ["name used twice: blood_perfusion"]
     outside = make_file("http://data.example.org/m.csv", "../m.csv", b"x")
     assert len(registry_problems([make_spec(outside)])) == 2
+    rooted = make_file("https://data.example.org/m.csv", "\\m.csv", b"x")
+    assert len(registry_problems([make_spec(rooted)])) == 1
     twice = make_spec(good, make_file("https://data.example.org/n", "M.csv", b"y"))
     assert registry_problems([twice]) == ["Mango_Dry_Matter: path used twice: m.csv"]
 
@@ -640,6 +643,21 @@ def test_a_new_pin_refreshes_the_folder_and_names_dropped_files(
     result = PublicDatasets.download("mango", tmp_path)
     assert result.stale_files == ("old.csv",)
     assert state(tmp_path) == "present"
+
+
+def test_pruning_deletes_nothing_behind_a_link(tmp_path, host, register):
+    """A folder that the user has put somewhere else since then, as a link."""
+    register(
+        make_spec(host.add("a.csv", CSV), host.add("old.csv", b"o", "raw/old.csv"))
+    )
+    PublicDatasets.download("mango", tmp_path / "data")
+    raw = tmp_path / "data" / "Mango_Dry_Matter" / "raw"
+    raw.rename(tmp_path / "elsewhere")
+    make_directory_link(raw, tmp_path / "elsewhere")
+    register(make_spec(host.add("a.csv", CSV + b"new")))
+    result = PublicDatasets.download("mango", tmp_path / "data", prune_stale=True)
+    assert result.stale_files == ("raw/old.csv",)
+    assert (tmp_path / "elsewhere" / "old.csv").read_bytes() == b"o"
 
 
 @pytest.mark.skipif(os.name != "nt", reason="needs a file system that ignores case")
