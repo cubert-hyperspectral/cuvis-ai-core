@@ -89,7 +89,7 @@ def build_cli() -> click.Group:
 
     @click.group()
     def cli() -> None:
-        """Cuvis.AI public dataset management."""
+        """CUVIS.AI public dataset management."""
 
     @cli.command("list")
     @_json_option

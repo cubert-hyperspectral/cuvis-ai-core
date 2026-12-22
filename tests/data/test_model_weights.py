@@ -556,7 +556,7 @@ def test_resolve_offline_miss_names_the_provisioning_command(
     )
     assert (
         "download-model download sam3" in msg
-        and "Settings > Cuvis.AI > Model weights" in msg
+        and "Settings > CUVIS.AI > Model weights" in msg
     )
     assert "explicit checkpoint path" in msg
 

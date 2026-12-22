@@ -2,8 +2,8 @@
 
 The public Cubert datasets on Hugging Face (``cubert-gmbh``) are registered
 here with exact pins: the dataset commit, the byte size and the file count. A
-consumer (the ``dataset`` CLI, a notebook, CuvisNEXT's Datasets tab) downloads
-them with :meth:`PublicDatasets.download` and learns what is on disk from
+consumer (the ``dataset`` CLI, a notebook, the Datasets tab of CUVIS.NEXT)
+downloads them with :meth:`PublicDatasets.download` and learns what is on disk from
 :meth:`PublicDatasets.status`, which reads exactly one fact: the marker file
 ``<data_dir>/<target_dir>/.cuvis-dataset.json``.
 
@@ -31,7 +31,7 @@ Marker contract (two phases, written atomically through a ``.tmp`` rename):
 
 Every operation that writes under ``data_dir`` holds the same
 ``<data_dir>/.cuvis-cache.lock`` the model cache uses on its root, so two
-CuvisNEXT instances sharing a datasets folder serialise. Library methods never
+CUVIS.NEXT instances sharing a datasets folder serialise. Library methods never
 print to stdout; human output goes to stderr.
 """
 
@@ -74,7 +74,7 @@ DATASET_TAGS: tuple[str, ...] = (
     "Tracking",
     "Statistical",
 )
-"""Task labels, in display order (CuvisNEXT renders the Task facet in it)."""
+"""Task labels, in display order (CUVIS.NEXT renders the Task facet in it)."""
 
 CAMERAS: tuple[str, ...] = ("XMR", "X4 SWIR")
 """Camera labels, in display order."""

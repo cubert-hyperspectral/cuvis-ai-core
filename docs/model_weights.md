@@ -1,10 +1,10 @@
 # Model weights: registry, cache contract and provisioning
 
-Every pretrained weight a Cuvis.AI plugin loads is served from a public, ungated mirror under the
+Every pretrained weight a CUVIS.AI plugin loads is served from a public, ungated mirror under the
 `cubert-gmbh` Hugging Face organisation, pinned to a mirror commit and a sha256. This page is the
 contract between the three parties that touch those files: the plugins that declare and load them,
 `cuvis-ai-core`'s registry and `download-model` CLI that provision them, and the consumers
-(CuvisNEXT, the installer helper, notebooks) that read the registry as JSON.
+(CUVIS.NEXT, the installer helper, notebooks) that read the registry as JSON.
 
 ## Where the rows come from
 
@@ -15,7 +15,7 @@ contract between the three parties that touch those files: the plugins that decl
 | source | who adds it | when |
 |---|---|---|
 | `plugin` | the plugin's package `__init__` calls `ModelWeights.register("<name>", WEIGHTS)` | at import, so `resolve()` inside the plugin and inside the offline child needs no manifest on disk |
-| `manifest` | `ModelWeights.load_manifests([dirs])` reads the `weights:` block of every plugin manifest | in environments that hold cuvis-ai but not the plugins (the CuvisNEXT venv, the installer helper); every `download-model` subcommand does this for `--plugins-dir` (default: cuvis-ai's packaged `configs/plugins` when cuvis-ai is installed) |
+| `manifest` | `ModelWeights.load_manifests([dirs])` reads the `weights:` block of every plugin manifest | in environments that hold cuvis-ai but not the plugins (the CUVIS.NEXT venv, the installer helper); every `download-model` subcommand does this for `--plugins-dir` (default: cuvis-ai's packaged `configs/plugins` when cuvis-ai is installed) |
 | `dict` | core itself, at import | the Cubert-trained Dinomaly pipelines no plugin owns (`TRAINED_PIPELINES`) |
 
 Precedence: an imported plugin's declaration wins over its manifest row. When the two differ, core
@@ -93,7 +93,7 @@ Fields core derives for every row (they appear in `list --json`, never in a mani
 
 ## The cache contract
 
-One rule, shared by core, the plugins and CuvisNEXT: a weight is **present** iff
+One rule, shared by core, the plugins and CUVIS.NEXT: a weight is **present** iff
 
 ```
 <hf_cache>/<cache_dir_name>/snapshots/<pinned revision>/<filename>
@@ -136,7 +136,7 @@ path = ModelWeights.materialize("dinov2_vitb14_reg4", dir) # a fixed path for lo
 `resolve` returns the present path, downloads on a miss when allowed (`download=None` means
 "unless `HF_HUB_OFFLINE` is set", the child's situation), else raises `ModelWeightsMissingError`
 whose message names the provisioning command: `'<name>' (...) is not in the model cache (<dir>).
-Provision it with: uv run download-model download <name> (CuvisNEXT: Settings > Cuvis.AI > Model
+Provision it with: uv run download-model download <name> (CUVIS.NEXT: Settings > CUVIS.AI > Model
 weights), or pass an explicit checkpoint path.` Registry downloads are anonymous (`token=False`); a
 stored Hugging Face login is never sent to a mirror. Library methods never print to stdout.
 
@@ -189,7 +189,7 @@ re-download`, `another operation is using the cache (<lock>)`.
 `download-model list --json --plugins-dir cuvis_ai/configs/plugins`, serialised with
 `index_json()` (two-space indent, declaration order, rows sorted by name, one trailing newline), is
 committed in cuvis-ai as `cuvis_ai/configs/plugins/weights.index.json`. Non-Python consumers (the
-CuvisNEXT installer generator, via CMake `string(JSON)`) read it; cuvis-ai CI regenerates and diffs
+CUVIS.NEXT installer generator, via CMake `string(JSON)`) read it; cuvis-ai CI regenerates and diffs
 it, so a stale pin cannot ship silently.
 
 ## Datasets
