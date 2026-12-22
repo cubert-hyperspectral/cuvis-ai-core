@@ -303,7 +303,8 @@ class Host:
         self.user_agents: set[str] = set()
         self.cut_after: int | None = None  # body bytes sent before the line drops
         self.raw_body: bytes | None = None  # sent as a chunked answer, as it stands
-        # How a Range request is answered: or "200" (ignored), "416", "wrong offset";
+        # How a Range request is answered: or "200" (ignored), "416", "wrong offset",
+        # "short" (a part of the rest);
         # "unasked" sends a 206 for a plain request.
         self.range_answer = "206"
         self.announce_length = True
@@ -352,11 +353,10 @@ class Host:
             return
         if (wanted and self.range_answer != "200") or self.range_answer == "unasked":
             shown = start + (self.range_answer in ("wrong offset", "unasked"))
-            body = data[shown:] if wanted else data
+            end = shown + 100 if self.range_answer == "short" else len(data)
+            body = data[shown:end] if wanted else data
             request.send_response(206)
-            request.send_header(
-                "Content-Range", f"bytes {shown}-{len(data) - 1}/{len(data)}"
-            )
+            request.send_header("Content-Range", f"bytes {shown}-{end - 1}/{len(data)}")
         else:
             body = data
             request.send_response(200)
@@ -465,7 +465,7 @@ def test_a_redirect_from_https_to_http_is_refused(
     assert host.requests == []
 
 
-@pytest.mark.parametrize("range_answer", ["206", "200", "416", "wrong offset"])
+@pytest.mark.parametrize("range_answer", ["206", "200", "416", "wrong offset", "short"])
 def test_a_cut_download_is_reported_and_continued(
     tmp_path, host, register, range_answer
 ):
@@ -578,6 +578,31 @@ def test_an_error_page_does_not_cost_what_arrived_before(tmp_path, host, registe
     PublicDatasets.download("mango", tmp_path)
     assert host.requests[-1] == ("/m.csv", "bytes=1000-")
     assert tree(tmp_path / "Mango_Dry_Matter") == {"m.csv": CSV}
+
+
+def test_the_files_are_on_the_disk_before_the_marker_says_complete(
+    tmp_path, host, register, monkeypatch
+):
+    """The marker is synced, so after a power cut it could be all that is left."""
+    archive = zip_of({"b.csv": b"bb"})
+    register(
+        make_spec(
+            host.add("a.csv", CSV), host.add("b.zip", archive, ".", unpacked_bytes=2)
+        )
+    )
+    synced = []
+    fsync = os.fsync
+
+    def record(descriptor):
+        synced.append(os.fstat(descriptor).st_size)
+        fsync(descriptor)
+
+    monkeypatch.setattr(os, "fsync", record)
+    PublicDatasets.download("mango", tmp_path)
+    folder = tmp_path / "Mango_Dry_Matter"
+    marker_size = (folder / MARKER_NAME).stat().st_size
+    assert synced[-1] == marker_size
+    assert {len(CSV), len(b"bb")} <= set(synced[:-1])
 
 
 def test_a_host_that_is_gone_is_named(tmp_path, register):

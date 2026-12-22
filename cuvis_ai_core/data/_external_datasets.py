@@ -327,28 +327,29 @@ class _NoDowngrade(HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _open(url: str, offset: int) -> tuple[Any, int]:
-    """Request ``url`` from ``offset`` on; returns the response and where it really starts.
+def _open(file: ExternalFile, offset: int) -> tuple[Any, int]:
+    """Request ``file`` from ``offset`` on; returns the response and where it really starts.
 
     A host that ignores the range, refuses it or answers another one starts at 0.
     """
     headers = {"User-Agent": f"cuvis-ai-core/{__version__}"}
     if offset:
         headers["Range"] = f"bytes={offset}-"
-    request = Request(url, headers=headers)
+    request = Request(file.url, headers=headers)
     try:
         response = build_opener(_NoDowngrade).open(request, timeout=_TIMEOUT_SECONDS)
     except HTTPError as exc:
         exc.close()
         if exc.code == 416 and offset:
-            return _open(url, 0)
+            return _open(file, 0)
         raise
     if response.status != 206 or not offset:
         return response, 0
-    if response.headers.get("Content-Range", "").startswith(f"bytes {offset}-"):
+    the_rest = f"bytes {offset}-{file.size_bytes - 1}/"
+    if response.headers.get("Content-Range", "").startswith(the_rest):
         return response, offset
     response.close()
-    return _open(url, 0)
+    return _open(file, 0)
 
 
 def _fetch(
@@ -362,7 +363,7 @@ def _fetch(
     if size == file.size_bytes:
         report(bytes_before + size)
         return
-    response, size = _open(file.url, size)
+    response, size = _open(file, size)
     with response:
         length = response.headers.get("Content-Length")
         if length is not None and size + int(length) != file.size_bytes:
@@ -376,6 +377,7 @@ def _fetch(
                 out.write(chunk)
                 size += len(chunk)
                 report(bytes_before + min(size, file.size_bytes))
+            _sync(out)
     if size > file.size_bytes or (size < file.size_bytes and length is None):
         staged.unlink()
         raise _wrong_size(file, size)
@@ -385,6 +387,12 @@ def _fetch(
             f"the connection to {urlsplit(file.url).netloc} ended after {size} of "
             f"{file.size_bytes} bytes; run the command again to continue"
         )
+
+
+def _sync(out: IO[bytes]) -> None:
+    """Bring a written file to the disk, before the marker that says it is complete."""
+    out.flush()
+    os.fsync(out.fileno())
 
 
 def _wrong_size(file: ExternalFile, size: int) -> ValueError:
@@ -504,3 +512,4 @@ def _unpack_entries(
         source = cast(IO[bytes], entry.open_member(entry.member))
         with source, unpacked.open("xb") as out:
             shutil.copyfileobj(source, out, _CHUNK)
+            _sync(out)
