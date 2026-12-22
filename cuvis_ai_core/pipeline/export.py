@@ -127,16 +127,6 @@ def _parse_ports(values: Iterable, what: str) -> list[PortRef]:
     return refs
 
 
-def _inbound_edges(pipeline: CuvisPipeline, node: Node) -> list[tuple[Node, str, str]]:
-    """``(predecessor, from_port, to_port)`` in the order ``forward`` gathers them."""
-    graph = pipeline._graph
-    edges: list[tuple[Node, str, str]] = []
-    for predecessor in graph.predecessors(node):
-        for _, edge in graph[predecessor][node].items():
-            edges.append((predecessor, edge["from_port"], edge["to_port"]))
-    return edges
-
-
 def select_span(
     pipeline: CuvisPipeline,
     inputs: Iterable[PortRef | tuple[str, str] | str],
@@ -200,7 +190,7 @@ def select_span(
             )
         span[node.name] = node
         feeds: dict[str, PortRef | list[PortRef]] = {}
-        edges = _inbound_edges(pipeline, node)
+        edges = pipeline._inbound_edges(node)
         for port_name, spec in node.INPUT_SPECS.items():
             ref = PortRef(node.name, port_name)
             if ref in declared_inputs:
@@ -623,7 +613,7 @@ def _declared_input_dtypes(
     for ref in refs:
         node = by_name[ref.node]
         declared = node.INPUT_SPECS[ref.port].dtype
-        for pred, from_port, to_port in _inbound_edges(pipeline, node):
+        for pred, from_port, to_port in pipeline._inbound_edges(node):
             if to_port == ref.port:
                 declared = pred.OUTPUT_SPECS[from_port].dtype
         labels.append(_dtype_label(declared))
@@ -1255,7 +1245,7 @@ def collect_examples(
             raise SpanSelectionError(f"Unknown input port {ref}.")
         sources = [
             PortRef(pred.name, from_port)
-            for pred, from_port, to_port in _inbound_edges(pipeline, node)
+            for pred, from_port, to_port in pipeline._inbound_edges(node)
             if to_port == ref.port
         ]
         feeds[ref] = sources[-1] if sources else None
