@@ -711,6 +711,15 @@ def test_a_folder_of_another_external_dataset_is_foreign(
         PublicDatasets.remove("mango", tmp_path)
     assert tree(folder) == before != {}
 
+    if complete:
+        result = PublicDatasets.download("mango", tmp_path, adopt=True)
+        assert tree(folder) == {**before, "m.csv": b"mango"}
+        assert state(tmp_path) == "present" and result.stale_files == ()
+    else:  # the other dataset's staging folder holds what was fetched for it
+        with pytest.raises(DatasetError, match=r"\.download is in the way"):
+            PublicDatasets.download("mango", tmp_path, adopt=True)
+        assert tree(folder) == before
+
 
 def test_pruning_deletes_nothing_behind_a_link(tmp_path, host, register):
     """A folder that the user has put somewhere else since then, as a link."""
@@ -1179,19 +1188,38 @@ def test_adopting_does_not_take_over_a_folder_named_like_the_staging_folder(
     assert state(tmp_path) == "foreign" and host.requests == []
 
 
-@pytest.mark.parametrize("adopt", [False, True])
 def test_a_folder_that_reads_as_absent_may_still_hold_a_staging_folder(
-    tmp_path, host, register, adopt
+    tmp_path, host, register
 ):
-    """``status`` looks past everything in a ``.cache`` folder."""
     register(make_spec(host.add("m.csv", CSV)))
-    mine = tmp_path / "Mango_Dry_Matter" / ".download" / ".cache" / "recording.raw"
-    mine.parent.mkdir(parents=True)
-    mine.write_bytes(b"mine")
+    mine = tmp_path / "Mango_Dry_Matter" / ".download" / "for later"
+    mine.mkdir(parents=True)
     assert state(tmp_path) == "absent"
     with pytest.raises(DatasetError, match=r"\.download is in the way.*Move it away"):
-        PublicDatasets.download("mango", tmp_path, adopt=adopt)
-    assert mine.read_bytes() == b"mine"
+        PublicDatasets.download("mango", tmp_path)
+    assert mine.exists()
+
+
+def test_files_in_a_cache_folder_are_the_users(tmp_path, host, register):
+    """Only for a Hugging Face dataset a ``.cache`` folder is what the hub left there."""
+    register(make_spec(host.add("m.csv", CSV)))
+    mine = tmp_path / "Mango_Dry_Matter" / ".cache" / "experiment.npy"
+    mine.parent.mkdir(parents=True)
+    mine.write_bytes(b"mine")
+    assert state(tmp_path) == "foreign"
+    with pytest.raises(DatasetError, match="pass --adopt"):
+        PublicDatasets.download("mango", tmp_path)
+
+
+def test_the_marker_is_not_written_through_a_link(tmp_path, host, register):
+    mine = tmp_path / "mine.txt"
+    mine.write_bytes(b"mine")
+    folder = tmp_path / "data" / "Mango_Dry_Matter"
+    folder.mkdir(parents=True)
+    os.link(mine, folder / f"{MARKER_NAME}.tmp")
+    register(make_spec(host.add("m.csv", CSV)))
+    PublicDatasets.download("mango", tmp_path / "data", adopt=True)
+    assert mine.read_bytes() == b"mine" and state(tmp_path / "data") == "present"
 
 
 # ----------------------------------------------------------------------------

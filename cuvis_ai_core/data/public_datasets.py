@@ -420,7 +420,8 @@ class PublicDatasets:
             has_files = any(
                 p.is_file()
                 for p in path.rglob("*")
-                if ".cache" not in p.relative_to(path).parts
+                if isinstance(spec, ExternalDatasetSpec)
+                or ".cache" not in p.relative_to(path).parts
             )
             state: DatasetState = "foreign" if has_files else "absent"
             return DatasetStatus(
@@ -703,6 +704,7 @@ class PublicDatasets:
     def _write_marker(target: Path, payload: dict[str, Any]) -> None:
         marker = target / MARKER_NAME
         tmp = marker.with_suffix(marker.suffix + ".tmp")
+        tmp.unlink(missing_ok=True)  # opening it would write through a link
         with tmp.open("w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=2)
             fh.flush()
