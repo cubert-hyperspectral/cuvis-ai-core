@@ -7,6 +7,10 @@ them with :meth:`PublicDatasets.download` and learns what is on disk from
 :meth:`PublicDatasets.status`, which reads exactly one fact: the marker file
 ``<data_dir>/<target_dir>/.cuvis-dataset.json``.
 
+Datasets that others publish on their own hosts are a second table with a row
+type of its own (:mod:`cuvis_ai_core.data._external_datasets`). Lookup, status,
+download and removal treat both alike; the JSON output keeps them apart.
+
 Marker contract (two phases, written atomically through a ``.tmp`` rename):
 
 * ``download`` writes ``{"state": "downloading", "repo_id", "revision",
@@ -14,14 +18,16 @@ Marker contract (two phases, written atomically through a ``.tmp`` rename):
   "complete", "repo_id", "revision", "file_count", "size_bytes",
   "finished_at", "files": [{"path", "size_bytes"}, ...]}`` when the snapshot
   returned; the ``files`` list is the repo's file list at the pinned revision.
+  For an external dataset ``dataset``, ``origin``, ``license`` and ``citation``
+  stand in place of ``repo_id``, and ``revision`` is a hash over its pins.
 * ``status`` maps: no directory -> ``absent``; a directory without a marker ->
   ``foreign`` (files present, not a Cubert download: never deleted, never
   written into without ``adopt``); an unparsable or ``downloading`` marker ->
   ``incomplete`` (the next download resumes); ``complete`` at another revision
   -> ``outdated``; ``complete`` at the pinned revision with every listed file
   present at its size -> ``present``, otherwise ``damaged``.
-* ``remove`` deletes a directory only when its marker names the expected repo,
-  so a user's own recordings in a same-named folder are never touched.
+* ``remove`` deletes a directory only when its marker names the expected repo
+  or external dataset, so a user's own recordings in a same-named folder are never touched.
 
 Every operation that writes under ``data_dir`` holds the same
 ``<data_dir>/.cuvis-cache.lock`` the model cache uses on its root, so two

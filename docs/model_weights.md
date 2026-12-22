@@ -217,6 +217,36 @@ deletes a folder only when its marker names the expected repo. The `dataset` CLI
 `download`, `remove`, `schema`) follows the `download-model` conventions; its progress events count
 files (`files_done` / `files_total`), bytes are `null`.
 
+### External datasets
+
+An external dataset is a public dataset that others publish on their own host. `EXTERNAL_DATASETS` in
+`cuvis_ai_core/data/_external_datasets.py` lists them with title, authors, DOI, citation, origin and
+the license of the data. `dataset list` shows them in a second block and says for each one:
+
+| Use | Meaning |
+|---|---|
+| `free to use` | the license allows commercial use; `dataset download NAME` fetches the files |
+| `needs --accept-license` | the license is another one, for example non-commercial, or none was found. The download stops with the license and its link until you confirm with `--accept-license` that you may use the data |
+| `link only` | no direct file link; get the data from the page that `dataset list -v` names |
+
+The files come from the origin, nothing is mirrored. Each one is pinned by size and sha256. They
+arrive in `<dataset folder>/.download`, an interrupted download continues there, and only when all of
+them match they are moved into place. Zip and tar archives are unpacked and then deleted, so for that
+time a dataset needs its space twice. An archive with an entry that leads out of the dataset folder, a
+link or more contents than pinned is refused. Progress events count bytes.
+
+The marker holds `dataset`, `origin`, `license` and `citation` in place of `repo_id`; its `revision`
+is a hash over the pins, so a changed pin reads as `outdated`.
+
+`dataset list --json` and `dataset status --json` hold only the `cubert-gmbh` datasets, because
+installed CUVIS.NEXT versions refuse a list with any other row. `--external` adds the key
+`external_datasets`; `status` and `download` also add it when an external dataset is named.
+
+To add a row: read the license of the data, not of the paper. Download the files once and look into
+them. Take size, sha256 and, for an archive, the unpacked size from that download, and compare them
+with the checksum the host states. A license joins `COMMERCIAL_LICENSES` only when it allows
+commercial use.
+
 ## Security notes
 
 Registry downloads never carry a token, and the child runs with `HF_HUB_OFFLINE=1` and the token
