@@ -205,7 +205,7 @@ higher. The only fact `status` reads is the marker `<data_dir>/<target_dir>/.cuv
 | marker | state |
 |---|---|
 | directory missing, or holding only hub bookkeeping | `absent` |
-| files but no marker | `foreign` (not a download of this dataset: never deleted, never written into without `--adopt`) |
+| files but no marker, or the marker of another external dataset | `foreign` (not a download of this dataset: never deleted, never written into without `--adopt`) |
 | `{"state": "downloading", ...}` or unparsable | `incomplete` (the next download resumes) |
 | `{"state": "complete", "revision": <other>, ...}` | `outdated` (`download` refreshes in place, reports files the new revision dropped, deletes them only with `--prune-stale`) |
 | `complete` at the pinned revision, every listed file present at its size | `present`, else `damaged` |

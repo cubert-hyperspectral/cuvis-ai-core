@@ -174,7 +174,7 @@ def fetch_files(
         clear_staging(target)
     # Left by an interrupted run and quick to make again from the archives beside it.
     shutil.rmtree(staging / _UNPACKED, ignore_errors=True)
-    in_place = [f for f in spec.files if not force and _is_in_place(f, target)]
+    in_place = {f for f in spec.files if not force and _is_in_place(f, target)}
     missing = {
         _inside(target, f"{STAGING_DIR}/{number:03d}-{file.sha256[:16]}"): file
         for number, file in enumerate(spec.files)
@@ -264,7 +264,7 @@ def _require_disk_space(missing: dict[Path, ExternalFile], target: Path) -> None
     free = shutil.disk_usage(target).free
     if needed > free:
         raise OSError(
-            f"it needs {format_bytes(needed)} in {target.parent}, which has "
+            f"it needs {format_bytes(needed)} in {target}, which has "
             f"{format_bytes(free)} free"
         )
 
@@ -485,7 +485,7 @@ def _unpack_entries(
         path = PurePosixPath(file.path, *parts)
         first = path.parts[0].casefold() if path.parts else ""
         if (
-            not (entry.is_dir or entry.is_regular)
+            not (entry.is_dir or (entry.is_regular and parts))
             or entry.name.startswith("/")
             or set(entry.name) & _NOT_ON_WINDOWS
             # "..", and names that Windows changes: it drops trailing dots and spaces.

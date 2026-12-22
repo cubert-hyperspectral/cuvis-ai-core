@@ -645,6 +645,73 @@ def test_a_new_pin_refreshes_the_folder_and_names_dropped_files(
     assert state(tmp_path) == "present"
 
 
+KINDS = ("absent", "incomplete", "outdated", "cut refresh", "damaged", "present")
+
+
+@pytest.mark.parametrize("flag", ["force", "adopt", "prune_stale"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_every_flag_works_on_every_folder_of_the_dataset(
+    tmp_path, host, register, kind, flag
+):
+    folder = tmp_path / "Mango_Dry_Matter"
+    old = host.add("a.csv", CSV)
+    if kind in ("absent", "incomplete"):
+        register(make_spec(old))
+    else:
+        register(make_spec(old, host.add("old.csv", b"old")))
+        PublicDatasets.download("mango", tmp_path)
+    if kind == "outdated":
+        register(make_spec(old))
+    if kind == "cut refresh":  # its marker has to carry the files of the old revision
+        register(make_spec(host.add("a.csv", CSV[::-1])))
+    if kind in ("incomplete", "cut refresh"):
+        host.cut_after = 1000
+        with pytest.raises(DatasetError, match="ended after 1000"):
+            PublicDatasets.download("mango", tmp_path)
+        host.cut_after = None
+    if kind == "damaged":
+        (folder / "a.csv").unlink()
+
+    host.requests.clear()
+    result = PublicDatasets.download("mango", tmp_path, **{flag: True})
+    assert state(tmp_path) == "present" and not (folder / ".download").exists()
+    dropped = kind in ("outdated", "cut refresh")
+    pruned = dropped and flag == "prune_stale"
+    assert result.stale_files == (("old.csv",) if dropped and not pruned else ())
+    assert (folder / "old.csv").exists() is (
+        kind not in ("absent", "incomplete") and not pruned
+    )
+    a_from = {"incomplete": "bytes=1000-", "cut refresh": "bytes=1000-"}.get(kind)
+    if flag == "force":
+        assert host.requests[0] == ("/a.csv", None)
+    elif kind in ("outdated", "present"):
+        assert host.requests == []
+    else:
+        assert host.requests == [("/a.csv", a_from)]
+
+
+@pytest.mark.parametrize("complete", [True, False], ids=["complete", "cut"])
+def test_a_folder_of_another_external_dataset_is_foreign(
+    tmp_path, host, register, complete
+):
+    """Renamed by hand: its marker names another dataset, so nothing in it is ours."""
+    barley = make_spec(host.add("b.csv", CSV), name="Barley", aliases=())
+    register(barley, make_spec(host.add("m.csv", b"mango")))
+    host.cut_after = None if complete else 1000
+    with contextlib.nullcontext() if complete else pytest.raises(DatasetError):
+        PublicDatasets.download("Barley", tmp_path)
+    host.cut_after = None
+    folder = (tmp_path / "Barley").rename(tmp_path / "Mango_Dry_Matter")
+    before = tree(folder)
+    assert state(tmp_path) == "foreign"
+    for flags in ({}, {"force": True}, {"prune_stale": True}):
+        with pytest.raises(DatasetError, match="pass --adopt"):
+            PublicDatasets.download("mango", tmp_path, **flags)
+    with pytest.raises(DatasetError, match="refusing to delete"):
+        PublicDatasets.remove("mango", tmp_path)
+    assert tree(folder) == before != {}
+
+
 def test_pruning_deletes_nothing_behind_a_link(tmp_path, host, register):
     """A folder that the user has put somewhere else since then, as a link."""
     register(
@@ -655,8 +722,11 @@ def test_pruning_deletes_nothing_behind_a_link(tmp_path, host, register):
     raw.rename(tmp_path / "elsewhere")
     make_directory_link(raw, tmp_path / "elsewhere")
     register(make_spec(host.add("a.csv", CSV + b"new")))
-    result = PublicDatasets.download("mango", tmp_path / "data", prune_stale=True)
-    assert result.stale_files == ("raw/old.csv",)
+    where = ("--data-dir", str(tmp_path / "data"))
+    pruned = run_cli("download", "mango", *where, "--prune-stale", "--json")
+    (row,) = json.loads(pruned.stdout)["external_datasets"]
+    assert row["stale_files"] == ["raw/old.csv"]
+    assert "(kept: behind a link): raw/old.csv" in pruned.stderr
     assert (tmp_path / "elsewhere" / "old.csv").read_bytes() == b"o"
 
 
@@ -723,7 +793,7 @@ def test_a_full_disk_is_reported_before_the_first_request(
     )
     usage = SimpleNamespace(free=len(CSV) + len(archive))
     monkeypatch.setattr("shutil.disk_usage", lambda path: usage)
-    with pytest.raises(DatasetError, match="needs 6.0 KiB.*6.0 KiB free"):
+    with pytest.raises(DatasetError, match="needs 6.0 KiB in .*Matter, .*6.0 KiB free"):
         PublicDatasets.download("mango", tmp_path)
     assert host.requests == []
     usage.free += 1
@@ -840,6 +910,7 @@ def test_archives_are_unpacked_into_their_folder(tmp_path, host, register, pack)
             pytest.param(pack({"good.txt": b"g", name: b"bad"}), id=f"{kind} {name}")
             for kind, pack in (("zip", zip_of), ("tar", tar_of))
             for name in (
+                ".",
                 "../out.txt",
                 "a/../../out.txt",
                 "a\\..\\..\\out.txt",
@@ -1236,5 +1307,7 @@ def test_cli_keeps_external_rows_under_their_own_key(
     named = json.loads(run_cli("status", "Barley", *where, "--json").stdout)
     assert named["datasets"] == [] and len(named["external_datasets"]) == 1
 
-    removed = run_cli("remove", "Barley", *where)
+    removed = run_cli("remove", "Barley", *where, "--json")
     assert removed.exit_code == 0 and not (data / "Barley").exists()
+    (row,) = json.loads(removed.stdout)["removed"]
+    assert row["name"] == "Barley" and row["freed_bytes"] > len(CSV)

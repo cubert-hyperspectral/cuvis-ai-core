@@ -211,9 +211,10 @@ def build_cli() -> click.Group:
                 return
             stale_by_name[spec.name] = list(result.stale_files)
             if result.stale_files:
+                kept = "behind a link" if prune_stale else "--prune-stale removes them"
                 click.echo(
                     f"{spec.name}: {len(result.stale_files)} file(s) from the previous revision "
-                    "are no longer part of this dataset (kept; --prune-stale removes them): "
+                    f"are no longer part of this dataset (kept: {kept}): "
                     + ", ".join(result.stale_files[:5]),
                     err=True,
                 )

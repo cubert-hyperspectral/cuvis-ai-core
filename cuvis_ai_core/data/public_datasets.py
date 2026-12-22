@@ -22,7 +22,8 @@ Marker contract (two phases, written atomically through a ``.tmp`` rename):
   stand in place of ``repo_id``, and ``revision`` is a hash over its pins.
 * ``status`` maps: no directory -> ``absent``; a directory without a marker ->
   ``foreign`` (files present, not a download of it: never deleted, never
-  written into without ``adopt``); an unparsable or ``downloading`` marker ->
+  written into without ``adopt``), as is an external dataset's directory whose
+  marker names another one; an unparsable or ``downloading`` marker ->
   ``incomplete`` (the next download resumes); ``complete`` at another revision
   -> ``outdated``; ``complete`` at the pinned revision with every listed file
   present at its size -> ``present``, otherwise ``damaged``.
@@ -425,6 +426,10 @@ class PublicDatasets:
             return DatasetStatus(
                 spec, path, state, cls._du(path) if has_files else None, None, None
             )
+        if marker and isinstance(spec, ExternalDatasetSpec) and not spec.owns(marker):
+            # The folder of another dataset, renamed by hand. On Hugging Face another
+            # repo_id is a repo that was renamed: that folder reads as outdated.
+            return DatasetStatus(spec, path, "foreign", cls._du(path), None, None)
         if not marker or marker.get("state") != "complete":
             return DatasetStatus(
                 spec, path, "incomplete", cls._du(path), None, marker or {}
