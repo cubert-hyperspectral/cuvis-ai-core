@@ -512,6 +512,8 @@ class PublicDatasets:
         with cls._locked(root, progress):
             current = cls.status(spec.name, root)
             if current.present and not force:
+                if isinstance(spec, ExternalDatasetSpec):
+                    clear_staging(target)  # left by a crash right after the marker
                 log(f"{spec.name}: present at {target}")
                 return DownloadResult(target, ())
             if current.state == "foreign" and not adopt:
@@ -527,7 +529,6 @@ class PublicDatasets:
             fetch: Callable[..., list[str]]
             if isinstance(spec, ExternalDatasetSpec):
                 cls._require_license(spec, accept_license)
-                cls._require_disk_space(spec, target)
                 fetch = partial(fetch_files, spec)
             else:
                 fetch = partial(cls._fetch_snapshot, *cls._require_hf_hub(), spec)
@@ -561,7 +562,9 @@ class PublicDatasets:
             files = [
                 {"path": p, "size_bytes": (target / p).stat().st_size} for p in paths
             ]
-            stale = sorted(previous_files - set(paths))
+            # normcase: on Windows a name that changed only in case is the same file.
+            now = {os.path.normcase(p) for p in paths}
+            stale = sorted(p for p in previous_files if os.path.normcase(p) not in now)
             if prune_stale:
                 for rel in stale:
                     (target / rel).unlink(missing_ok=True)
@@ -668,8 +671,9 @@ class PublicDatasets:
                 print(f"    {spec.title} (version {spec.version})")
                 print(f"    by:      {', '.join(spec.authors)}")
                 print(f"    cite:    {spec.citation}")
-                if spec.doi:
-                    print(f"    doi:     https://doi.org/{spec.doi}")
+                if spec.dois:
+                    links = ", ".join(f"https://doi.org/{doi}" for doi in spec.dois)
+                    print(f"    doi:     {links}")
                 if spec.license_url:
                     print(f"    license: {spec.license_url}")
                 print(f"    origin:  {spec.landing_page}")
@@ -761,18 +765,6 @@ class PublicDatasets:
             raise DatasetError(f"{terms}, then run again with --accept-license.")
         log(f"{terms}.")
         log(f"Please cite: {spec.citation}")
-
-    @classmethod
-    def _require_disk_space(cls, spec: ExternalDatasetSpec, target: Path) -> None:
-        """Stop before a download that cannot fit; archives and contents both count."""
-        needed = sum(f.size_bytes + (f.unpacked_bytes or 0) for f in spec.files)
-        needed -= cls._du(target)  # what an interrupted download left
-        free = shutil.disk_usage(target.parent).free
-        if needed > free:
-            raise DatasetError(
-                f"'{spec.name}' needs {format_bytes(needed)} in {target.parent}, which "
-                f"has {format_bytes(free)} free."
-            )
 
     @staticmethod
     def _require_hf_hub() -> tuple[Callable[..., str], Any]:

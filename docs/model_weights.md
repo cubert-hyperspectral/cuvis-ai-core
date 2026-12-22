@@ -230,10 +230,12 @@ the license of the data. `dataset list` shows them in a second block and says fo
 | `link only` | no direct file link; get the data from the page that `dataset list -v` names |
 
 The files come from the origin, nothing is mirrored. Each one is pinned by size and sha256. They
-arrive in `<dataset folder>/.download`, an interrupted download continues there, and only when all of
-them match they are moved into place. Zip and tar archives are unpacked and then deleted, so for that
-time a dataset needs its space twice. An archive with an entry that leads out of the dataset folder, a
-link or more contents than pinned is refused. Progress events count bytes.
+arrive in `<dataset folder>/.download`, an interrupted download continues there, and archives (zip, tar)
+are unpacked there. The files move into place only when all of that went well, so a download that fails
+leaves the present files alone. An archive and its contents need their space at the same time; the
+archive is deleted at the end. An archive with an entry that leads out of the dataset folder, with a
+link, with two files of one name (Windows ignores case) or with more contents than pinned is refused.
+Progress events count bytes.
 
 The marker holds `dataset`, `origin`, `license` and `citation` in place of `repo_id`; its `revision`
 is a hash over the pins, so a changed pin reads as `outdated`.

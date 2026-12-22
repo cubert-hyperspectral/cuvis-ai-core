@@ -26,15 +26,19 @@ import time
 import zipfile
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
-from functools import partial
 from pathlib import Path, PurePosixPath
-from typing import IO, Any
+from typing import IO, Any, NamedTuple, cast
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from cuvis_ai_core import __version__
-from cuvis_ai_core.data._provisioning import MARKER_NAME, ProgressEmitter, sha256_of
+from cuvis_ai_core.data._provisioning import (
+    MARKER_NAME,
+    ProgressEmitter,
+    format_bytes,
+    sha256_of,
+)
 
 COMMERCIAL_LICENSES: frozenset[str] = frozenset(
     {"Apache-2.0", "CC-BY-4.0", "CC0-1.0", "MIT"}
@@ -71,7 +75,7 @@ class ExternalDatasetSpec:
     version: str
     license: str | None
     license_url: str | None = None
-    doi: str | None = None
+    dois: tuple[str, ...] = ()
     files: tuple[ExternalFile, ...] = ()
     aliases: tuple[str, ...] = ()
 
@@ -156,22 +160,23 @@ def fetch_files(
 ) -> list[str]:
     """Bring every pinned file of ``spec`` into ``target``; returns the paths in there.
 
-    Files arrive in ``<target>/.download`` first, where a later call continues what an
-    interrupted one left. Only when size and sha256 of all of them are right, they are
-    moved into place and archives are unpacked. The staging folder stays until the
-    caller has recorded the result: :func:`clear_staging`.
+    Everything happens in ``<target>/.download`` first: the files arrive there, where a
+    later call continues what an interrupted one left, their size and sha256 are
+    checked, and archives are unpacked. Only when all of that went well the files move
+    into place, so a failure leaves the present ones alone. The staging folder stays
+    until the caller has recorded the result: :func:`clear_staging`.
     """
-    staging = _inside(target, STAGING_DIR)
     if force:
         clear_staging(target)
-    staging.mkdir(exist_ok=True)
-
     in_place = [f for f in spec.files if not force and _is_in_place(f, target)]
     missing = {
-        staging / f"{number:03d}-{file.sha256[:16]}": file
+        _inside(target, f"{STAGING_DIR}/{number:03d}-{file.sha256[:16]}"): file
         for number, file in enumerate(spec.files)
         if file not in in_place
     }
+    _require_disk_space(missing, target)
+    (target / STAGING_DIR).mkdir(exist_ok=True)
+
     bytes_done = sum(f.size_bytes for f in in_place)
     report = _progress_reporter(progress, spec)
     for staged, file in missing.items():
@@ -188,16 +193,64 @@ def fetch_files(
                 "pinned file"
             )
 
-    paths = [f.path for f in in_place]
+    ready = _Ready(target, in_place)
+    for staged, file in missing.items():
+        if file.unpacked_bytes is None:
+            ready.add(file.path, staged)
     for staged, file in missing.items():
         if file.unpacked_bytes is not None:
-            paths += _unpack(staged, file, target)
-        else:
-            destination = _inside(target, file.path)
+            _unpack(staged, file, ready)
+    return ready.move_into_place()
+
+
+class _Ready:
+    """Checked files in the staging folder and where each of them goes."""
+
+    def __init__(self, target: Path, in_place: Iterable[ExternalFile]) -> None:
+        self._target = target
+        self._staged: dict[str, Path] = {}
+        self._taken: set[str] = set()
+        self._in_place = [file.path for file in in_place]
+        for path in self._in_place:
+            self._take(path)
+
+    def _take(self, path: str) -> None:
+        """Refuse a second file under a name that Windows treats as the same one."""
+        key = "/".join(_windows_name(part) for part in path.split("/"))
+        if key in self._taken:
+            raise ValueError(f"the dataset has more than one file for {path}")
+        self._taken.add(key)
+
+    def add(self, path: str, staged: Path) -> None:
+        """``staged`` becomes ``path`` in the dataset folder."""
+        self._take(path)
+        _inside(self._target, path)
+        self._staged[path] = staged
+
+    def move_into_place(self) -> list[str]:
+        """Move everything; returns all paths, also of the files that were there."""
+        for path, staged in self._staged.items():
+            destination = self._target / path
             destination.parent.mkdir(parents=True, exist_ok=True)
             os.replace(staged, destination)
-            paths.append(file.path)
-    return sorted(set(paths))
+        return sorted([*self._in_place, *self._staged])
+
+
+def _windows_name(name: str) -> str:
+    """The name as Windows compares it: no case, no trailing dots or spaces."""
+    return name.rstrip(". ").casefold()
+
+
+def _require_disk_space(missing: dict[Path, ExternalFile], target: Path) -> None:
+    """Stop before a download that cannot fit; an archive and its contents both count."""
+    needed = sum(f.size_bytes + (f.unpacked_bytes or 0) for f in missing.values())
+    needed -= sum(staged.stat().st_size for staged in missing if staged.is_file())
+    free = shutil.disk_usage(target).free
+    if needed > free:
+        raise OSError(
+            f"it needs {format_bytes(needed)} in {target.parent}, which has "
+            f"{format_bytes(free)} free"
+        )
 
 
 def clear_staging(target: Path) -> None:
@@ -282,22 +335,32 @@ def _fetch(
         report(bytes_before + size)
         return
     response, size = _open(file.url, size)
-    with response, staged.open("ab" if size else "wb") as out:
-        while size <= file.size_bytes and (chunk := response.read(_CHUNK)):
-            out.write(chunk)
-            size += len(chunk)
-            report(bytes_before + min(size, file.size_bytes))
-    if size > file.size_bytes:
+    with response:
+        length = response.headers.get("Content-Length")
+        if length is not None and size + int(length) != file.size_bytes:
+            # Another file or an error page: refused before it replaces anything.
+            raise _wrong_size(file, size + int(length))
+        with staged.open("ab" if size else "wb") as out:
+            while size <= file.size_bytes and (chunk := response.read(_CHUNK)):
+                out.write(chunk)
+                size += len(chunk)
+                report(bytes_before + min(size, file.size_bytes))
+    if size > file.size_bytes or (size < file.size_bytes and length is None):
         staged.unlink()
-        raise ValueError(
-            f"{file.url} sends more than the pinned {file.size_bytes} bytes"
-        )
+        raise _wrong_size(file, size)
     if size < file.size_bytes:
         # urllib reports a dropped connection like a normal end of the body.
         raise OSError(
             f"the connection to {urlsplit(file.url).netloc} ended after {size} of "
             f"{file.size_bytes} bytes; run the command again to continue"
         )
+
+
+def _wrong_size(file: ExternalFile, size: int) -> ValueError:
+    """The error for an answer that cannot be the pinned file."""
+    return ValueError(
+        f"{file.url} sends {size} bytes instead of the pinned {file.size_bytes}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -313,70 +376,89 @@ def _inside(target: Path, relative: str) -> Path:
     return destination
 
 
-def _unpack(staged: Path, file: ExternalFile, target: Path) -> list[str]:
-    """Unpack a zip or tar into ``target / file.path``; returns the paths in ``target``.
+def _unpack(staged: Path, file: ExternalFile, ready: _Ready) -> None:
+    """Unpack a zip or tar next to itself and hand its files to ``ready``.
 
     The contents come from somebody else: every entry is checked before the first byte
-    is written, and writing stops at ``file.unpacked_bytes``.
+    is written.
     """
-    entries: list[_Entry]
     # tar first: a zip as the last member of a plain tar looks like a zip from its end.
     if tarfile.is_tarfile(staged):
         with tarfile.open(staged) as tar:
-            entries = [
-                (m.name, m.isdir(), m.isreg(), partial(tar.extractfile, m)) for m in tar
-            ]
-            return _write_entries(entries, file, target)
-    if zipfile.is_zipfile(staged):
-        with zipfile.ZipFile(staged) as archive:
-            entries = [
+            _unpack_entries(
                 (
-                    m.filename,
-                    m.is_dir(),
-                    not stat.S_ISLNK(m.external_attr >> 16),
-                    partial(archive.open, m),
-                )
-                for m in archive.infolist()
-            ]
-            return _write_entries(entries, file, target)
-    raise ValueError(f"{file.url} is neither a zip nor a tar archive")
-
-
-_Entry = tuple[str, bool, bool, Callable[[], IO[bytes] | None]]
-"""Name, whether it is a folder, whether it is a regular file, how to open it."""
-
-
-def _write_entries(
-    entries: Iterable[_Entry], file: ExternalFile, target: Path
-) -> list[str]:
-    """Write the regular files of an archive, once every entry passed the check."""
-    to_write = []
-    for name, is_dir, is_regular, open_entry in entries:
-        parts = [part for part in name.split("/") if part not in ("", ".")]
-        relative = PurePosixPath(file.path, *parts)
-        # Windows ignores case, trailing dots and trailing spaces in a file name.
-        first = relative.parts[0].rstrip(". ").casefold() if relative.parts else ""
-        if (
-            not (is_dir or is_regular)
-            or name.startswith("/")
-            or ".." in parts
-            or set(name) & {"\\", ":"}
-            or first in (MARKER_NAME, STAGING_DIR)
-        ):
-            raise ValueError(f"unsafe entry {name!r} in {file.url}")
-        if not is_dir:
-            destination = _inside(target, relative.as_posix())
-            to_write.append((relative.as_posix(), destination, open_entry))
-
-    left = file.unpacked_bytes or 0
-    for _, destination, open_entry in to_write:
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        with open_entry() as source, destination.open("wb") as out:  # type: ignore[union-attr]
-            while chunk := source.read(_CHUNK):
-                left -= len(chunk)
-                if left < 0:
-                    raise ValueError(
-                        f"{file.url} unpacks to more than {file.unpacked_bytes} bytes"
+                    _Entry(m.name, m.isdir(), m.isreg(), m.size, tar.extractfile, m)
+                    for m in tar
+                ),
+                staged,
+                file,
+                ready,
+            )
+    elif zipfile.is_zipfile(staged):
+        with zipfile.ZipFile(staged) as archive:
+            _unpack_entries(
+                (
+                    _Entry(
+                        m.filename,
+                        m.is_dir(),
+                        not stat.S_ISLNK(m.external_attr >> 16),
+                        m.file_size,
+                        archive.open,
+                        m,
                     )
-                out.write(chunk)
-    return [relative for relative, _, _ in to_write]
+                    for m in archive.infolist()
+                ),
+                staged,
+                file,
+                ready,
+            )
+    else:
+        raise ValueError(f"{file.url} is neither a zip nor a tar archive")
+
+
+class _Entry(NamedTuple):
+    """One entry of a zip or tar, read through ``open_member(member)``."""
+
+    name: str
+    is_dir: bool
+    is_regular: bool
+    size: int
+    open_member: Callable[[Any], IO[bytes] | None]
+    member: Any
+
+
+def _unpack_entries(
+    entries: Iterable[_Entry], staged: Path, file: ExternalFile, ready: _Ready
+) -> None:
+    """Check every entry, then write the regular files into the staging folder."""
+    to_write: list[tuple[_Entry, Path]] = []
+    unpacked_bytes = 0
+    for entry in entries:
+        parts = [part for part in entry.name.split("/") if part not in ("", ".")]
+        path = PurePosixPath(file.path, *parts)
+        first = _windows_name(path.parts[0]) if path.parts else ""
+        if (
+            not (entry.is_dir or entry.is_regular)
+            or entry.name.startswith("/")
+            or ".." in parts
+            or set(entry.name) & {"\\", ":"}
+            or first.startswith(MARKER_NAME)
+            or first == STAGING_DIR
+        ):
+            raise ValueError(f"unsafe entry {entry.name!r} in {file.url}")
+        if entry.is_dir:
+            continue
+        # Checked while listing: reading on through a tar means unpacking this entry.
+        unpacked_bytes += entry.size
+        if unpacked_bytes > (file.unpacked_bytes or 0):
+            raise ValueError(
+                f"{file.url} unpacks to more than {file.unpacked_bytes} bytes"
+            )
+        unpacked = staged.with_name(f"{staged.name}.{len(to_write)}")
+        ready.add(path.as_posix(), unpacked)
+        to_write.append((entry, unpacked))
+
+    for entry, unpacked in to_write:
+        source = cast(IO[bytes], entry.open_member(entry.member))
+        with source, unpacked.open("wb") as out:
+            shutil.copyfileobj(source, out, _CHUNK)
