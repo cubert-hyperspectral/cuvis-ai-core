@@ -201,6 +201,7 @@ class CuvisPipeline:
         from cuvis_ai_core.training.config import PipelineMetadata
 
         self._graph = nx.MultiDiGraph()
+        self._connections_made = 0  # numbers the edges, see connect()
         self._metadata = PipelineMetadata(name=name, cuvis_ai_version=__version__)
         # Bare plugin names this pipeline was built from. Carried through
         # serialize() so a saved pipeline keeps its mandatory ``plugins:``
@@ -320,13 +321,16 @@ class CuvisPipeline:
             if target_node not in self._graph:
                 self._assign_counter_and_add_node(target_node)
 
-            # Add edge between Node objects (not IDs)
+            # Add edge between Node objects (not IDs). The graph lists edges by node, so
+            # each one carries its place in the order of the connect calls.
             self._graph.add_edge(
                 source_node,
                 target_node,
                 from_port=source_port.name,
                 to_port=target_port.name,
+                order=self._connections_made,
             )
+            self._connections_made += 1
 
             # Invalidate caches when graph structure changes
             if "_sorted_nodes" in self.__dict__:
@@ -335,6 +339,15 @@ class CuvisPipeline:
             self._validation_cache.clear()
             # A new edge can add a later reader for an existing port.
             self._last_consumer_cache.clear()
+
+    def _inbound_edges(self, node: Node) -> list[tuple[Node, str, str]]:
+        """``(predecessor, from_port, to_port)`` in the order the connections were made."""
+        edges = sorted(
+            self._graph.in_edges(node, data=True), key=lambda edge: edge[2]["order"]
+        )
+        return [
+            (source, data["from_port"], data["to_port"]) for source, _, data in edges
+        ]
 
     def _assign_counter_and_add_node(self, node: Node) -> None:
         """Assign counter to node based on existing nodes with same base name.
@@ -577,8 +590,11 @@ class CuvisPipeline:
                 )
             )
 
+        # In the order they were made: loading connects them in the order of this list.
         connection_configs: list[ConnectionConfig] = []
-        for source_node, target_node, edge_data in self._graph.edges(data=True):
+        for source_node, target_node, edge_data in sorted(
+            self._graph.edges(data=True), key=lambda edge: edge[2]["order"]
+        ):
             from_port = edge_data.get("from_port")
             to_port = edge_data.get("to_port")
             if from_port is None or to_port is None:
@@ -1610,25 +1626,21 @@ class CuvisPipeline:
                 node_inputs[port_name] = batch[port_name]
 
         # Get from predecessor connections; an edge supersedes a batch value of the
-        # same name, and a variadic port collects its edges into a list of its own
-        # (never into a list that came from the batch).
+        # same name, and a variadic port collects its edges, in the order they were
+        # connected, into a list of its own (never into a list that came from the batch).
         fan_in_started: set[str] = set()
-        for predecessor_node in self._graph.predecessors(node):
-            for _, edge_data in self._graph[predecessor_node][node].items():
-                from_port = edge_data["from_port"]
-                to_port = edge_data["to_port"]
+        for predecessor_node, from_port, to_port in self._inbound_edges(node):
+            if (predecessor_node.name, from_port) in port_data:
+                source_data = port_data[(predecessor_node.name, from_port)]
 
-                if (predecessor_node.name, from_port) in port_data:
-                    source_data = port_data[(predecessor_node.name, from_port)]
-
-                    port_spec = getattr(node, "INPUT_SPECS", {}).get(to_port)
-                    if getattr(port_spec, "variadic", False):
-                        if to_port not in fan_in_started:
-                            node_inputs[to_port] = []
-                            fan_in_started.add(to_port)
-                        node_inputs[to_port].append(source_data)
-                    else:
-                        node_inputs[to_port] = source_data
+                port_spec = getattr(node, "INPUT_SPECS", {}).get(to_port)
+                if getattr(port_spec, "variadic", False):
+                    if to_port not in fan_in_started:
+                        node_inputs[to_port] = []
+                        fan_in_started.add(to_port)
+                    node_inputs[to_port].append(source_data)
+                else:
+                    node_inputs[to_port] = source_data
 
         return node_inputs
 

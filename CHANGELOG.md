@@ -6,6 +6,7 @@
 - Product names in capitals (CUVIS.NEXT, CUVIS.AI) in `CLAUDE.md`, `TODOS.md`, two docs pages, the package description, one example, and the docstrings and the environment note of the orchestrator and the TensorRT engine cache; identifiers keep their spelling. `cuvis_ai_core/data/` and its docs page follow.
 - Lock: docutils 0.22.4 to 0.23.2 (CVE-2026-144963, CVE-2026-144966). It comes in through twine only, a development dependency.
 - CI: the pip-audit step ignores CVE-2026-137940 (pillow 13.0.0, an ImageMath division that crashes the process). No pillow release has a fix yet, and cuvis-ai-core uses no ImageMath.
+- A variadic input port gets its values in the order the connections were made, also after the pipeline is saved and loaded, and in an exported ONNX graph. Until now a saved pipeline listed its connections by source node, so a node that treats its inputs by position (a fusion with one weight per map, a model with one block per input) could get them in another order after loading, without an error. The run and the export also moved two connections from one node next to each other when a connection from another node lay between them. An input port for a single value that has several connections takes the last one made, also after a reload. Pipelines saved before keep the order written in their file. The order changes in none of the pipelines that ship with cuvis-ai.
 
 ## 0.21.3 - 2026-12-16
 
