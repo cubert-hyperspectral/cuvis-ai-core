@@ -146,6 +146,9 @@ EXTERNAL_DATASETS: tuple[ExternalDatasetSpec, ...] = ()
 STAGING_DIR = ".download"
 """Folder inside the dataset folder that holds files until all are checked."""
 
+_UNPACKED = "unpacked"
+"""Folder in the staging folder for the contents of archives."""
+
 _CHUNK = 1 << 20  # 1 MiB
 _TIMEOUT_SECONDS = 60.0
 _PROGRESS_SECONDS = 0.5
@@ -163,11 +166,14 @@ def fetch_files(
     Everything happens in ``<target>/.download`` first: the files arrive there, where a
     later call continues what an interrupted one left, their size and sha256 are
     checked, and archives are unpacked. Only when all of that went well the files move
-    into place, so a failure leaves the present ones alone. The staging folder stays
-    until the caller has recorded the result: :func:`clear_staging`.
+    into place, so a failure before that leaves the present ones alone. The staging
+    folder stays until the caller has recorded the result: :func:`clear_staging`.
     """
+    staging = _inside(target, STAGING_DIR)
     if force:
         clear_staging(target)
+    # Left by an interrupted run and quick to make again from the archives beside it.
+    shutil.rmtree(staging / _UNPACKED, ignore_errors=True)
     in_place = [f for f in spec.files if not force and _is_in_place(f, target)]
     missing = {
         _inside(target, f"{STAGING_DIR}/{number:03d}-{file.sha256[:16]}"): file
@@ -175,7 +181,7 @@ def fetch_files(
         if file not in in_place
     }
     _require_disk_space(missing, target)
-    (target / STAGING_DIR).mkdir(exist_ok=True)
+    staging.mkdir(exist_ok=True)
 
     bytes_done = sum(f.size_bytes for f in in_place)
     report = _progress_reporter(progress, spec)
@@ -209,23 +215,38 @@ class _Ready:
     def __init__(self, target: Path, in_place: Iterable[ExternalFile]) -> None:
         self._target = target
         self._staged: dict[str, Path] = {}
-        self._taken: set[str] = set()
+        self._files: set[str] = set()
+        self._folders: set[str] = set()
         self._in_place = [file.path for file in in_place]
         for path in self._in_place:
             self._take(path)
+        self._unpacked = target / STAGING_DIR / _UNPACKED
+        self._unpacked.mkdir()
 
     def _take(self, path: str) -> None:
-        """Refuse a second file under a name that Windows treats as the same one."""
-        key = "/".join(_windows_name(part) for part in path.split("/"))
-        if key in self._taken:
-            raise ValueError(f"the dataset has more than one file for {path}")
-        self._taken.add(key)
+        """Refuse a name that is taken already. Windows ignores case, so we do too."""
+        name = PurePosixPath(path.casefold())
+        folders = {folder.as_posix() for folder in name.parents}
+        taken = name.as_posix() in self._files or name.as_posix() in self._folders
+        if taken or folders & self._files:
+            raise ValueError(f"the dataset has more than one file or folder for {path}")
+        self._files.add(name.as_posix())
+        self._folders |= folders
 
-    def add(self, path: str, staged: Path) -> None:
-        """``staged`` becomes ``path`` in the dataset folder."""
+    def add(self, path: str, staged: Path | None = None) -> Path:
+        """``staged`` becomes ``path`` in the dataset folder.
+
+        Without ``staged`` this returns a new place in the staging folder to write to.
+        """
         self._take(path)
-        _inside(self._target, path)
-        self._staged[path] = staged
+        destination = _inside(self._target, path)
+        in_the_way = [p for p in destination.parents if p.is_file()]
+        if destination.is_dir():
+            in_the_way.append(destination)
+        if in_the_way:
+            raise ValueError(f"{in_the_way[0]} is in the way of {path}; move it away")
+        self._staged[path] = staged or self._unpacked / str(len(self._staged))
+        return self._staged[path]
 
     def move_into_place(self) -> list[str]:
         """Move everything; returns all paths, also of the files that were there."""
@@ -234,11 +255,6 @@ class _Ready:
             destination.parent.mkdir(parents=True, exist_ok=True)
             os.replace(staged, destination)
         return sorted([*self._in_place, *self._staged])
-
-
-def _windows_name(name: str) -> str:
-    """The name as Windows compares it: no case, no trailing dots or spaces."""
-    return name.rstrip(". ").casefold()
 
 
 def _require_disk_space(missing: dict[Path, ExternalFile], target: Path) -> None:
@@ -369,15 +385,15 @@ def _wrong_size(file: ExternalFile, size: int) -> ValueError:
 
 
 def _inside(target: Path, relative: str) -> Path:
-    """``target / relative``, refused when a link on the way leads out of ``target``."""
+    """``target / relative``, refused when a link stands there or on the way."""
     destination = target / relative
-    if not destination.resolve().is_relative_to(target.resolve()):
-        raise ValueError(f"{relative} leads out of the dataset folder {target}")
+    if destination.resolve() != target.resolve() / relative:
+        raise ValueError(f"{destination} is a link or lies behind one")
     return destination
 
 
 def _unpack(staged: Path, file: ExternalFile, ready: _Ready) -> None:
-    """Unpack a zip or tar next to itself and hand its files to ``ready``.
+    """Unpack a zip or tar into the staging folder and hand its files to ``ready``.
 
     The contents come from somebody else: every entry is checked before the first byte
     is written.
@@ -390,7 +406,6 @@ def _unpack(staged: Path, file: ExternalFile, ready: _Ready) -> None:
                     _Entry(m.name, m.isdir(), m.isreg(), m.size, tar.extractfile, m)
                     for m in tar
                 ),
-                staged,
                 file,
                 ready,
             )
@@ -408,7 +423,6 @@ def _unpack(staged: Path, file: ExternalFile, ready: _Ready) -> None:
                     )
                     for m in archive.infolist()
                 ),
-                staged,
                 file,
                 ready,
             )
@@ -428,7 +442,7 @@ class _Entry(NamedTuple):
 
 
 def _unpack_entries(
-    entries: Iterable[_Entry], staged: Path, file: ExternalFile, ready: _Ready
+    entries: Iterable[_Entry], file: ExternalFile, ready: _Ready
 ) -> None:
     """Check every entry, then write the regular files into the staging folder."""
     to_write: list[tuple[_Entry, Path]] = []
@@ -436,12 +450,13 @@ def _unpack_entries(
     for entry in entries:
         parts = [part for part in entry.name.split("/") if part not in ("", ".")]
         path = PurePosixPath(file.path, *parts)
-        first = _windows_name(path.parts[0]) if path.parts else ""
+        first = path.parts[0].casefold() if path.parts else ""
         if (
             not (entry.is_dir or entry.is_regular)
             or entry.name.startswith("/")
-            or ".." in parts
             or set(entry.name) & {"\\", ":"}
+            # "..", and names that Windows changes: it drops trailing dots and spaces.
+            or any(part[-1] in ". " for part in parts)
             or first.startswith(MARKER_NAME)
             or first == STAGING_DIR
         ):
@@ -454,11 +469,9 @@ def _unpack_entries(
             raise ValueError(
                 f"{file.url} unpacks to more than {file.unpacked_bytes} bytes"
             )
-        unpacked = staged.with_name(f"{staged.name}.{len(to_write)}")
-        ready.add(path.as_posix(), unpacked)
-        to_write.append((entry, unpacked))
+        to_write.append((entry, ready.add(path.as_posix())))
 
     for entry, unpacked in to_write:
         source = cast(IO[bytes], entry.open_member(entry.member))
-        with source, unpacked.open("wb") as out:
+        with source, unpacked.open("xb") as out:
             shutil.copyfileobj(source, out, _CHUNK)

@@ -232,10 +232,11 @@ the license of the data. `dataset list` shows them in a second block and says fo
 The files come from the origin, nothing is mirrored. Each one is pinned by size and sha256. They
 arrive in `<dataset folder>/.download`, an interrupted download continues there, and archives (zip, tar)
 are unpacked there. The files move into place only when all of that went well, so a download that fails
-leaves the present files alone. An archive and its contents need their space at the same time; the
-archive is deleted at the end. An archive with an entry that leads out of the dataset folder, with a
-link, with two files of one name (Windows ignores case) or with more contents than pinned is refused.
-Progress events count bytes.
+before that leaves the present files alone. An archive and its contents need their space at the same
+time; the archive is deleted at the end. An archive is refused when an entry leads out of the dataset
+folder, is a link or has a name that Windows changes (a trailing dot or space), when two files have one
+name (Windows ignores case) or when it holds more than pinned. Nothing is written through a link in the
+dataset folder. Progress events count bytes.
 
 The marker holds `dataset`, `origin`, `license` and `citation` in place of `repo_id`; its `revision`
 is a hash over the pins, so a changed pin reads as `outdated`.

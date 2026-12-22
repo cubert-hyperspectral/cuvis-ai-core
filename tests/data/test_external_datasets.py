@@ -174,9 +174,17 @@ def registry_problems(specs) -> list[str]:
         problems += [
             f"{spec.name}: not https: {u}" for u in urls if not u.startswith("https://")
         ]
+        paths = [file.path.lower() for file in spec.files if not file.unpacked_bytes]
+        problems += [
+            f"{spec.name}: path used twice: {p}"
+            for p in sorted(set(paths))
+            if paths.count(p) > 1
+        ]
         for file in spec.files:
             parts = file.path.split("/")
-            if file.path != "." and ({"", ".", ".."} & set(parts) or ":" in file.path):
+            if file.path != "." and (
+                ":" in file.path or any(not p or p[-1] in ". " for p in parts)
+            ):
                 problems.append(f"{spec.name}: path not relative: {file.path}")
             if file.path.casefold().startswith((MARKER_NAME, ".download")):
                 problems.append(f"{spec.name}: name is ours: {file.path}")
@@ -203,6 +211,8 @@ def test_the_rules_find_a_bad_row():
     assert registry_problems([alias_taken]) == ["name used twice: blood_perfusion"]
     outside = make_file("http://data.example.org/m.csv", "../m.csv", b"x")
     assert len(registry_problems([make_spec(outside)])) == 2
+    twice = make_spec(good, make_file("https://data.example.org/n", "M.csv", b"y"))
+    assert registry_problems([twice]) == ["Mango_Dry_Matter: path used twice: m.csv"]
 
 
 def test_only_a_known_license_counts_as_commercial_use():
@@ -596,8 +606,9 @@ def test_remove_deletes_only_a_folder_this_dataset_owns(tmp_path, host, register
     folder = tmp_path / "Mango_Dry_Matter"
     folder.mkdir()
     (folder / "mine.csv").write_bytes(b"mine")
-    with pytest.raises(DatasetError, match="pass --adopt"):
-        PublicDatasets.download("mango", tmp_path)
+    for flags in ({}, {"force": True}, {"prune_stale": True}):
+        with pytest.raises(DatasetError, match="pass --adopt"):
+            PublicDatasets.download("mango", tmp_path, **flags)
     with pytest.raises(DatasetError, match="refusing to delete"):
         PublicDatasets.remove("mango", tmp_path)
     PublicDatasets.download("mango", tmp_path, adopt=True)
@@ -722,7 +733,9 @@ def test_archives_are_unpacked_into_their_folder(tmp_path, host, register, pack)
                 "C:/out.txt",
                 "good.txt:stream",
                 MARKER_NAME,
-                f"./{MARKER_NAME.upper()}. ",
+                f"./{MARKER_NAME.upper()}",
+                "good.txt.",
+                "folder /file.txt",
                 f"{MARKER_NAME}.tmp",
                 ".download/x",
             )
@@ -760,13 +773,16 @@ def test_an_archive_larger_than_pinned_is_not_unpacked(tmp_path, host, register,
 
 
 @pytest.mark.parametrize("pack", [zip_of, tar_of])
-@pytest.mark.parametrize("other", ["LABELS.csv", "labels.csv. ", "./labels.csv"])
+@pytest.mark.parametrize("other", ["LABELS.csv", "./labels.csv", "Labels.csv/a.csv"])
 def test_two_files_with_one_name_are_refused(tmp_path, host, register, pack, other):
-    """On Windows the second one would replace the first without a word."""
-    twice = pack({"labels.csv": b"1", other: b"2"})
-    register(make_spec(host.add("a.bin", twice, ".", unpacked_bytes=2)))
-    with pytest.raises(DatasetError, match="more than one file for"):
-        PublicDatasets.download("mango", tmp_path / "one")
+    """On Windows the second one would replace the first without a word, and a file
+    and a folder of one name do not go together anywhere."""
+    for number, entries in enumerate(
+        ({"labels.csv": b"1", other: b"2"}, {other: b"2", "labels.csv": b"1"})
+    ):
+        register(make_spec(host.add("a.bin", pack(entries), ".", unpacked_bytes=2)))
+        with pytest.raises(DatasetError, match="more than one file or folder for"):
+            PublicDatasets.download("mango", tmp_path / f"one{number}")
 
     once = pack({other: b"2"})
     register(
@@ -775,10 +791,56 @@ def test_two_files_with_one_name_are_refused(tmp_path, host, register, pack, oth
             host.add("labels.csv", b"1"),
         )
     )
-    with pytest.raises(DatasetError, match="more than one file for"):
+    with pytest.raises(DatasetError, match="more than one file or folder for"):
         PublicDatasets.download("mango", tmp_path / "two")
     left = tree(tmp_path / "two" / "Mango_Dry_Matter")
     assert all(path.startswith(".download/") for path in left)
+
+
+@pytest.mark.parametrize("order", [("node", "node/b.csv"), ("node/b.csv", "node")])
+def test_a_folder_where_a_file_goes_is_found_before_anything_moves(
+    tmp_path, host, register, order
+):
+    folder = tmp_path / "Mango_Dry_Matter"
+    old, new = order
+    register(make_spec(host.add("a", b"old", "a.csv"), host.add("n", b"n", old)))
+    PublicDatasets.download("mango", tmp_path)
+    register(make_spec(host.add("a", b"new", "a.csv"), host.add("n", b"m", new)))
+    with pytest.raises(DatasetError, match="in the way of n.*move it away"):
+        PublicDatasets.download("mango", tmp_path)
+    assert (folder / "a.csv").read_bytes() == b"old"
+    PublicDatasets.remove("mango", tmp_path)
+    PublicDatasets.download("mango", tmp_path)
+    assert tree(folder) == {"a.csv": b"new", new: b"m"}
+
+
+def test_an_interrupted_unpacking_does_not_eat_the_space_for_the_next_one(
+    tmp_path, host, register, monkeypatch
+):
+    archive = zip_of({"a.csv": CSV, "b.csv": CSV})
+    register(make_spec(host.add("a.zip", archive, ".", unpacked_bytes=2 * len(CSV))))
+    replace_file = os.replace
+
+    def interrupted(source, destination):
+        if Path(destination).name == "a.csv":
+            raise KeyboardInterrupt
+        replace_file(source, destination)
+
+    monkeypatch.setattr(os, "replace", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        PublicDatasets.download("mango", tmp_path)
+    monkeypatch.setattr(os, "replace", replace_file)
+    staging = tmp_path / "Mango_Dry_Matter" / ".download"
+    seen = []
+
+    def disk_usage(path):
+        seen.append(sum(f.stat().st_size for f in staging.rglob("*") if f.is_file()))
+        return SimpleNamespace(free=2 * len(CSV))
+
+    monkeypatch.setattr("shutil.disk_usage", disk_usage)
+    PublicDatasets.download("mango", tmp_path)
+    assert seen == [len(archive)] and len(host.requests) == 1
+    assert state(tmp_path) == "present"
 
 
 def test_a_broken_archive_leaves_the_present_files_alone(tmp_path, host, register):
@@ -831,9 +893,23 @@ def test_a_link_in_an_adopted_folder_does_not_lead_outside(
     else:
         file = host.add("m.csv", CSV, "raw/m.csv")
     register(make_spec(file))
-    with pytest.raises(DatasetError, match="leads out of the dataset folder"):
+    with pytest.raises(DatasetError, match="is a link or lies behind one"):
         PublicDatasets.download("mango", tmp_path / "data", adopt=True)
     assert list(elsewhere.iterdir()) == []
+
+
+def test_a_link_inside_an_adopted_folder_does_not_merge_two_files(
+    tmp_path, host, register
+):
+    folder = tmp_path / "Mango_Dry_Matter"
+    (folder / "a").mkdir(parents=True)
+    (folder / "mine.txt").write_bytes(b"mine")
+    make_directory_link(folder / "b", folder / "a")
+    archive = zip_of({"a/x.csv": b"1", "b/x.csv": b"2"})
+    register(make_spec(host.add("a.zip", archive, ".", unpacked_bytes=2)))
+    with pytest.raises(DatasetError, match="is a link or lies behind one"):
+        PublicDatasets.download("mango", tmp_path, adopt=True)
+    assert list((folder / "a").iterdir()) == []
 
 
 @pytest.mark.parametrize("as_archive", [False, True], ids=["plain file", "archive"])
@@ -854,19 +930,26 @@ def test_a_hard_link_in_an_adopted_folder_keeps_the_other_file(
     assert mine.read_bytes() == b"mine" and (folder / "m.csv").read_bytes() == CSV
 
 
-def test_a_link_in_the_staging_folder_is_not_followed(tmp_path, host, register):
+@pytest.mark.parametrize("unpacked", [False, True], ids=["download", "unpacked"])
+def test_a_link_in_the_staging_folder_is_not_followed(
+    tmp_path, host, register, unpacked
+):
     mine = tmp_path / "mine.csv"
     mine.write_bytes(b"mine")
-    file = host.add("m.csv", CSV)
+    file = host.add("a.zip", zip_of({"m.csv": CSV}), ".", unpacked_bytes=len(CSV))
     register(make_spec(file))
     staging = tmp_path / "data" / "Mango_Dry_Matter" / ".download"
-    staging.mkdir(parents=True)
+    link = staging / ("unpacked/0" if unpacked else f"000-{file.sha256[:16]}")
+    link.parent.mkdir(parents=True)
     try:
-        (staging / f"000-{file.sha256[:16]}").symlink_to(mine)
+        link.symlink_to(mine)
     except OSError:
         pytest.skip("symbolic links need a privilege on this Windows")
-    with pytest.raises(DatasetError, match="leads out of the dataset folder"):
+    if unpacked:
         PublicDatasets.download("mango", tmp_path / "data", adopt=True)
+    else:
+        with pytest.raises(DatasetError, match="is a link or lies behind one"):
+            PublicDatasets.download("mango", tmp_path / "data", adopt=True)
     assert mine.read_bytes() == b"mine"
 
 
