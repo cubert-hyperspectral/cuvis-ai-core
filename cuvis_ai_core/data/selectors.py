@@ -276,7 +276,7 @@ def _norm_source(path: str) -> str:
     """Normalize a source path for comparison (never for identity).
 
     ``files`` / ``file_indices`` selectors written by an external author (e.g.
-    the CuvisNEXT split designer) may differ from the module's enumerated
+    the CUVIS.NEXT split designer) may differ from the module's enumerated
     ``SampleRef.source`` in separator style or drive-letter case even when they
     name the same file; that made an exact string match silently select 0
     samples. Comparison-only defense: ``SampleRef.uid`` derivation is

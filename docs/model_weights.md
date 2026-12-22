@@ -1,10 +1,10 @@
 # Model weights: registry, cache contract and provisioning
 
-Every pretrained weight a Cuvis.AI plugin loads is served from a public, ungated mirror under the
+Every pretrained weight a CUVIS.AI plugin loads is served from a public, ungated mirror under the
 `cubert-gmbh` Hugging Face organisation, pinned to a mirror commit and a sha256. This page is the
 contract between the three parties that touch those files: the plugins that declare and load them,
 `cuvis-ai-core`'s registry and `download-model` CLI that provision them, and the consumers
-(CuvisNEXT, the installer helper, notebooks) that read the registry as JSON.
+(CUVIS.NEXT, the installer helper, notebooks) that read the registry as JSON.
 
 ## Where the rows come from
 
@@ -15,7 +15,7 @@ contract between the three parties that touch those files: the plugins that decl
 | source | who adds it | when |
 |---|---|---|
 | `plugin` | the plugin's package `__init__` calls `ModelWeights.register("<name>", WEIGHTS)` | at import, so `resolve()` inside the plugin and inside the offline child needs no manifest on disk |
-| `manifest` | `ModelWeights.load_manifests([dirs])` reads the `weights:` block of every plugin manifest | in environments that hold cuvis-ai but not the plugins (the CuvisNEXT venv, the installer helper); every `download-model` subcommand does this for `--plugins-dir` (default: cuvis-ai's packaged `configs/plugins` when cuvis-ai is installed) |
+| `manifest` | `ModelWeights.load_manifests([dirs])` reads the `weights:` block of every plugin manifest | in environments that hold cuvis-ai but not the plugins (the CUVIS.NEXT venv, the installer helper); every `download-model` subcommand does this for `--plugins-dir` (default: cuvis-ai's packaged `configs/plugins` when cuvis-ai is installed) |
 | `dict` | core itself, at import | the Cubert-trained Dinomaly pipelines no plugin owns (`TRAINED_PIPELINES`) |
 
 Precedence: an imported plugin's declaration wins over its manifest row. When the two differ, core
@@ -93,7 +93,7 @@ Fields core derives for every row (they appear in `list --json`, never in a mani
 
 ## The cache contract
 
-One rule, shared by core, the plugins and CuvisNEXT: a weight is **present** iff
+One rule, shared by core, the plugins and CUVIS.NEXT: a weight is **present** iff
 
 ```
 <hf_cache>/<cache_dir_name>/snapshots/<pinned revision>/<filename>
@@ -136,7 +136,7 @@ path = ModelWeights.materialize("dinov2_vitb14_reg4", dir) # a fixed path for lo
 `resolve` returns the present path, downloads on a miss when allowed (`download=None` means
 "unless `HF_HUB_OFFLINE` is set", the child's situation), else raises `ModelWeightsMissingError`
 whose message names the provisioning command: `'<name>' (...) is not in the model cache (<dir>).
-Provision it with: uv run download-model download <name> (CuvisNEXT: Settings > Cuvis.AI > Model
+Provision it with: uv run download-model download <name> (CUVIS.NEXT: Settings > CUVIS.AI > Model
 weights), or pass an explicit checkpoint path.` Registry downloads are anonymous (`token=False`); a
 stored Hugging Face login is never sent to a mirror. Library methods never print to stdout.
 
@@ -189,7 +189,7 @@ re-download`, `another operation is using the cache (<lock>)`.
 `download-model list --json --plugins-dir cuvis_ai/configs/plugins`, serialised with
 `index_json()` (two-space indent, declaration order, rows sorted by name, one trailing newline), is
 committed in cuvis-ai as `cuvis_ai/configs/plugins/weights.index.json`. Non-Python consumers (the
-CuvisNEXT installer generator, via CMake `string(JSON)`) read it; cuvis-ai CI regenerates and diffs
+CUVIS.NEXT installer generator, via CMake `string(JSON)`) read it; cuvis-ai CI regenerates and diffs
 it, so a stale pin cannot ship silently.
 
 ## Datasets
@@ -205,7 +205,7 @@ higher. The only fact `status` reads is the marker `<data_dir>/<target_dir>/.cuv
 | marker | state |
 |---|---|
 | directory missing, or holding only hub bookkeeping | `absent` |
-| files but no marker | `foreign` (not a Cubert download: never deleted, never written into without `--adopt`) |
+| files but no marker, or the marker of another external dataset | `foreign` (not a download of this dataset: never deleted, never written into without `--adopt`) |
 | `{"state": "downloading", ...}` or unparsable | `incomplete` (the next download resumes) |
 | `{"state": "complete", "revision": <other>, ...}` | `outdated` (`download` refreshes in place, reports files the new revision dropped, deletes them only with `--prune-stale`) |
 | `complete` at the pinned revision, every listed file present at its size | `present`, else `damaged` |
@@ -213,9 +213,44 @@ higher. The only fact `status` reads is the marker `<data_dir>/<target_dir>/.cuv
 `download` writes the `downloading` marker before the first byte and the `complete` marker (with
 `files: [{path, size_bytes}]`, the repo's file list at the pinned revision) only after
 `snapshot_download` returned every file; markers are written through a `.tmp` rename. `remove`
-deletes a folder only when its marker names the expected repo. The `dataset` CLI (`list`, `status`,
+deletes a folder only when its marker names the expected repo. `--adopt` hands a `foreign` folder over
+as a whole: a file in it with the name of a dataset file is replaced, and `remove` deletes everything
+in it. The `dataset` CLI (`list`, `status`,
 `download`, `remove`, `schema`) follows the `download-model` conventions; its progress events count
 files (`files_done` / `files_total`), bytes are `null`.
+
+### External datasets
+
+An external dataset is a public dataset that others publish on their own host. `EXTERNAL_DATASETS` in
+`cuvis_ai_core/data/_external_datasets.py` lists them with title, authors, DOI, citation, origin and
+the license of the data. `dataset list` shows them in a second block and says for each one:
+
+| Use | Meaning |
+|---|---|
+| `free to use` | the license allows commercial use; `dataset download NAME` fetches the files |
+| `needs --accept-license` | the license is another one, for example non-commercial, or none was found. The download stops with the license and its link until you confirm with `--accept-license` that you may use the data |
+| `link only` | no direct file link; get the data from the page that `dataset list -v` names |
+
+The files come from the origin, nothing is mirrored. Each one is pinned by size and sha256. They
+arrive in `<dataset folder>/.download`, an interrupted download continues there, and archives (zip, tar)
+are unpacked there. The files move into place only when all of that went well, so a download that fails
+before that leaves the present files alone. An archive and its contents need their space at the same
+time; the archive is deleted at the end. An archive is refused when an entry leads out of the dataset
+folder, is a link or has a name that Windows does not allow, when two files have one name (Windows
+ignores case) or when it holds more than pinned. Empty folders of an archive are not created. Nothing
+is written or deleted through a link in the dataset folder. Progress events count bytes.
+
+The marker holds `dataset`, `origin`, `license` and `citation` in place of `repo_id`; its `revision`
+is a hash over the pins, so a changed pin reads as `outdated`.
+
+`dataset list --json` and `dataset status --json` hold only the `cubert-gmbh` datasets, because
+installed CUVIS.NEXT versions refuse a list with any other row. `--external` adds the key
+`external_datasets`; `status` and `download` also add it when an external dataset is named.
+
+To add a row: read the license of the data, not of the paper. Download the files once and look into
+them. Take size, sha256 and, for an archive, the unpacked size from that download, and compare them
+with the checksum the host states. A license joins `COMMERCIAL_LICENSES` only when it allows
+commercial use.
 
 ## Security notes
 

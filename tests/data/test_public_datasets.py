@@ -290,7 +290,7 @@ def test_foreign_folder_is_refused_unless_adopted(tmp_path, fake_hub):
     target = tmp_path / LENTILS.target_dir
     target.mkdir()
     (target / "mine.cu3s").write_bytes(b"mine")
-    with pytest.raises(DatasetError, match="is not a Cubert download; pass --adopt"):
+    with pytest.raises(DatasetError, match="is not a download of .*; pass --adopt"):
         PublicDatasets.download("Lentils", tmp_path)
     assert calls == [] and (target / "mine.cu3s").exists()
     PublicDatasets.download("Lentils", tmp_path, adopt=True)
@@ -344,7 +344,7 @@ def test_remove_requires_a_marker_naming_the_repo(tmp_path):
     assert PublicDatasets.remove("Lentils", tmp_path) == 0  # absent
     target.mkdir()
     (target / "mine.cu3s").write_bytes(b"mine")
-    with pytest.raises(DatasetError, match="not a downloaded Cubert dataset"):
+    with pytest.raises(DatasetError, match="is not a download of 'Lentils'"):
         PublicDatasets.remove("Lentils", tmp_path)
     _marker(
         target,
@@ -542,9 +542,8 @@ def test_cli_progress_json_and_errors(cli_env, fake_hub):
     refused = cli_env.runner.invoke(
         cli_env.cli, ["remove", "Demo_Object_Tracking", "--data-dir", str(cli_env.data)]
     )
-    assert (
-        refused.exit_code == 1 and "not a downloaded Cubert dataset" in refused.stderr
-    )
+    assert refused.exit_code == 1
+    assert "is not a download of 'Demo_Object_Tracking'" in refused.stderr
     assert (foreign / "session.cu3s").exists()
 
 

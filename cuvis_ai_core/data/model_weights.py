@@ -1,6 +1,6 @@
-"""Model-weight registry and provisioning for Cuvis.AI.
+"""Model-weight registry and provisioning for CUVIS.AI.
 
-Every pretrained weight a Cuvis.AI plugin loads is served from a Cubert-controlled
+Every pretrained weight a CUVIS.AI plugin loads is served from a Cubert-controlled
 mirror under the ``cubert-gmbh`` Hugging Face organisation: public, ungated,
 byte-identical to upstream, commit-pinned and sha256-verified. The registry is
 the single source of truth for where a weight lives and what it is for; plugins
@@ -17,7 +17,7 @@ Where the rows come from (:class:`RegisteredWeight.source`):
   child) needs no manifest on disk.
 * ``manifest``: :meth:`ModelWeights.load_manifests` reads the ``weights:`` block
   of every plugin manifest in a directory, for environments that hold cuvis-ai
-  but not the plugins (the CuvisNEXT venv, the installer helper). An imported
+  but not the plugins (the CUVIS.NEXT venv, the installer helper). An imported
   plugin's declaration wins over its manifest row; a pin difference is reported
   once on stderr and flagged as ``pin_mismatch``.
 * ``dict``: the Cubert-trained pipelines below, which no plugin owns.
@@ -102,7 +102,7 @@ USED_FOR_LABELS: tuple[str, ...] = (
     "Backbone",
     "Trained pipeline",
 )
-"""The fixed ``used_for`` vocabulary, in display order (CuvisNEXT renders the facet in it)."""
+"""The fixed ``used_for`` vocabulary, in display order (CUVIS.NEXT renders the facet in it)."""
 
 WEIGHTS_HOSTS: tuple[str, ...] = ("huggingface.co", "us.aws.cdn.hf.co")
 """Hosts a download talks to: the hub, and the CDN its ``resolve`` redirects large files to.
@@ -392,7 +392,7 @@ _TRAINED_PIPELINES_PLUGIN = "dinomaly"
 
 
 class ModelWeights:
-    """Registry, resolver and provisioning downloader for Cuvis.AI model weights.
+    """Registry, resolver and provisioning downloader for CUVIS.AI model weights.
 
     Class-level state on purpose: plugins register at import, the CLI loads
     manifests, and every consumer in the process sees one registry. Library
@@ -616,7 +616,7 @@ class ModelWeights:
         )
         return (
             f"{what} is not in the model cache ({cache_dir}). Provision it with: "
-            f"uv run download-model download {name} (CuvisNEXT: Settings > Cuvis.AI > "
+            f"uv run download-model download {name} (CUVIS.NEXT: Settings > CUVIS.AI > "
             "Model weights), or pass an explicit checkpoint path."
         )
 
@@ -1412,7 +1412,7 @@ class ModelWeights:
         *,
         custom: bool = False,
     ) -> ModelDownloadError:
-        """Translate a hub exception into the sentence a user (or CuvisNEXT) sees."""
+        """Translate a hub exception into the sentence a user (or CUVIS.NEXT) sees."""
         if isinstance(exc, ModelDownloadError):
             return exc
         _, errors = cls._require_hf_hub()

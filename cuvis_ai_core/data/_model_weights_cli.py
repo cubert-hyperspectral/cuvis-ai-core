@@ -106,7 +106,7 @@ def build_cli() -> click.Group:
 
     @click.group()
     def cli() -> None:
-        """Cuvis.AI model-weight provisioning."""
+        """CUVIS.AI model-weight provisioning."""
 
     @cli.command("list")
     @_json_option
