@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Lock: docutils 0.22.4 to 0.23.2 (CVE-2026-144963, CVE-2026-144966). It comes in through twine only, a development dependency.
+- CI: the pip-audit step ignores CVE-2026-137940 (pillow 13.0.0, an ImageMath division that crashes the process). No pillow release has a fix yet, and cuvis-ai-core uses no ImageMath.
+
 ## 0.21.3 - 2026-12-16
 
 - The README banner follows the reader's light or dark theme, and the README writes the product name as CUVIS.AI.
