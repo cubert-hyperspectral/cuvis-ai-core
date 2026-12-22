@@ -7,6 +7,7 @@ from cuvis_ai_schemas.plugin import LocalPluginSource, PluginCapabilityEntry
 from loguru import logger
 
 from cuvis_ai_core.utils.node_registry import NodeRegistry
+from tests import fixtures
 from tests.fixtures import shadow_a, shadow_b, shadow_c
 
 pytestmark = pytest.mark.unit
@@ -43,6 +44,53 @@ def test_builtin_path_is_not_shadowed_by_a_plugin_namesake(builtin_a):
     assert reg.get(B) is shadow_b.Shadowed
     # the simple name keeps its old meaning: a loaded plugin first
     assert reg.get("Shadowed") is shadow_b.Shadowed
+
+
+def test_a_path_nobody_registered_is_imported_not_answered_by_a_namesake():
+    reg = NodeRegistry()
+    reg.register_plugins_installed({"shadow": _plugin("shadow", B)})
+
+    assert reg.get(A) is shadow_a.Shadowed
+
+
+@pytest.mark.parametrize(
+    "path, error",
+    [
+        ("tests.fixtures.no_such_module.Shadowed", ImportError),
+        ("tests.fixtures.config_factory.Shadowed", AttributeError),
+    ],
+)
+def test_a_path_without_a_class_raises_and_names_the_loaded_namesake(path, error):
+    reg = NodeRegistry()
+    reg.register_plugins_installed({"shadow": _plugin("shadow", B)})
+
+    with pytest.raises(error, match=B.replace(".", r"\.")):
+        reg.get(path)
+
+
+def test_the_error_of_a_missing_path_names_every_class_of_that_name(builtin_a):
+    reg = NodeRegistry()
+    reg.register_plugins_installed(
+        {"first": _plugin("first", B), "second": _plugin("second", C)}
+    )
+
+    with pytest.raises(ImportError) as excinfo:
+        reg.get("tests.fixtures.no_such_module.Shadowed")
+
+    assert all(path in str(excinfo.value) for path in (A, B, C))
+
+
+def test_the_error_of_a_missing_path_names_a_builtin_without_an_instance(builtin_a):
+    with pytest.raises(ImportError, match=A.replace(".", r"\.")):
+        NodeRegistry.get("tests.fixtures.no_such_module.Shadowed")
+
+
+def test_a_reexported_path_resolves_to_the_loaded_class(monkeypatch):
+    monkeypatch.setattr(fixtures, "Shadowed", shadow_b.Shadowed, raising=False)
+    reg = NodeRegistry()
+    reg.register_plugins_installed({"shadow": _plugin("shadow", B)})
+
+    assert reg.get("tests.fixtures.Shadowed") is shadow_b.Shadowed
 
 
 def test_plugin_namesakes_stay_reachable_by_full_path():

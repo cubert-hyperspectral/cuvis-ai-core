@@ -167,10 +167,12 @@ class NodeRegistry:
 
         Resolution order (instance mode):
         0. A full path resolves to the plugin or built-in class at exactly that
-           path, so a plugin class never shadows a built-in of the same name
-        1. Check instance plugins (if instance mode)
-        2. Check built-in registry (O(1) lookup)
+           path
+        1. Check instance plugins by simple name (if instance mode)
+        2. Check built-in registry by simple name (O(1) lookup)
         3. Try importlib for full paths (e.g., "my_package.MyNode")
+
+        A full path never resolves to a class of the same name at another path.
 
         Args:
             class_identifier: Either a simple class name for built-in nodes
@@ -208,14 +210,8 @@ class NodeRegistry:
                 return builtin
 
         # 1. Check instance plugins first (if instance provided)
-        if instance is not None:
-            if class_identifier in instance.loaded_plugin_nodes:
-                return instance.loaded_plugin_nodes[class_identifier]
-            # For full paths, also check if last component is in plugins
-            if "." in class_identifier:
-                class_name = class_identifier.rsplit(".", 1)[1]
-                if class_name in instance.loaded_plugin_nodes:
-                    return instance.loaded_plugin_nodes[class_name]
+        if instance is not None and class_identifier in instance.loaded_plugin_nodes:
+            return instance.loaded_plugin_nodes[class_identifier]
 
         # 2. Check built-in registry (both modes)
         if class_identifier in cls._builtin_registry:
@@ -223,7 +219,21 @@ class NodeRegistry:
 
         # 3. Try importlib for custom nodes (must have dot in path)
         if "." in class_identifier:
-            return cls._import_from_path(class_identifier)
+            try:
+                return cls._import_from_path(class_identifier)
+            except (ImportError, AttributeError) as exc:
+                # A class of the same name at another path is no answer, but the reader
+                # of a yaml with an outdated path needs to know which ones there are.
+                class_name = class_identifier.rsplit(".", 1)[1]
+                known = [] if instance is None else list(instance.loaded_plugin_paths)
+                if class_name in cls._builtin_registry:
+                    known.append(cls._class_path(cls._builtin_registry[class_name]))
+                namesakes = sorted({p for p in known if p.endswith(f".{class_name}")})
+                if not namesakes:
+                    raise
+                raise type(exc)(
+                    f"{exc} Loaded classes of that name: {', '.join(namesakes)}."
+                ) from exc
 
         # Not found - provide helpful error
         available = cls.list_builtin_nodes()
