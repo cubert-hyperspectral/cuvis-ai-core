@@ -205,7 +205,7 @@ higher. The only fact `status` reads is the marker `<data_dir>/<target_dir>/.cuv
 | marker | state |
 |---|---|
 | directory missing, or holding only hub bookkeeping | `absent` |
-| files but no marker | `foreign` (not a Cubert download: never deleted, never written into without `--adopt`) |
+| files but no marker | `foreign` (not a download of this dataset: never deleted, never written into without `--adopt`) |
 | `{"state": "downloading", ...}` or unparsable | `incomplete` (the next download resumes) |
 | `{"state": "complete", "revision": <other>, ...}` | `outdated` (`download` refreshes in place, reports files the new revision dropped, deletes them only with `--prune-stale`) |
 | `complete` at the pinned revision, every listed file present at its size | `present`, else `damaged` |
@@ -213,7 +213,9 @@ higher. The only fact `status` reads is the marker `<data_dir>/<target_dir>/.cuv
 `download` writes the `downloading` marker before the first byte and the `complete` marker (with
 `files: [{path, size_bytes}]`, the repo's file list at the pinned revision) only after
 `snapshot_download` returned every file; markers are written through a `.tmp` rename. `remove`
-deletes a folder only when its marker names the expected repo. The `dataset` CLI (`list`, `status`,
+deletes a folder only when its marker names the expected repo. `--adopt` hands a `foreign` folder over
+as a whole: a file in it with the name of a dataset file is replaced, and `remove` deletes everything
+in it. The `dataset` CLI (`list`, `status`,
 `download`, `remove`, `schema`) follows the `download-model` conventions; its progress events count
 files (`files_done` / `files_total`), bytes are `null`.
 

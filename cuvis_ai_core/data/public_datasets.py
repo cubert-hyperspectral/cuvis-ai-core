@@ -21,7 +21,7 @@ Marker contract (two phases, written atomically through a ``.tmp`` rename):
   For an external dataset ``dataset``, ``origin``, ``license`` and ``citation``
   stand in place of ``repo_id``, and ``revision`` is a hash over its pins.
 * ``status`` maps: no directory -> ``absent``; a directory without a marker ->
-  ``foreign`` (files present, not a Cubert download: never deleted, never
+  ``foreign`` (files present, not a download of it: never deleted, never
   written into without ``adopt``); an unparsable or ``downloading`` marker ->
   ``incomplete`` (the next download resumes); ``complete`` at another revision
   -> ``outdated``; ``complete`` at the pinned revision with every listed file
@@ -493,8 +493,9 @@ class PublicDatasets:
         ``downloading`` before the first byte and as ``complete`` (with the file
         manifest) after every pinned file arrived, so a crash mid-way reads
         ``incomplete`` and the next call resumes. An external dataset whose license is
-        not known to allow commercial use needs ``accept_license``. Refreshing an ``outdated`` directory keeps files the new revision no longer
-        lists and reports them as ``stale_files``; ``prune_stale`` deletes them.
+        not known to allow commercial use needs ``accept_license``. Refreshing an
+        ``outdated`` directory keeps files the new revision no longer lists and reports
+        them as ``stale_files``; ``prune_stale`` deletes them.
         Progress counts files on Hugging Face (``files_done`` / ``files_total``, the
         bytes are not known) and bytes for an external dataset.
 
@@ -519,8 +520,8 @@ class PublicDatasets:
                 return DownloadResult(target, ())
             if current.state == "foreign" and not adopt:
                 raise DatasetError(
-                    f"{target} exists and is not a Cubert download; pass --adopt to manage it "
-                    "(Remove will then delete it)."
+                    f"{target} exists and is not a download of '{spec.name}'; pass "
+                    "--adopt to manage it (Remove will then delete it)."
                 )
             previous_files = {
                 str(f.get("path"))
@@ -531,7 +532,8 @@ class PublicDatasets:
             if isinstance(spec, ExternalDatasetSpec):
                 cls._require_license(spec, accept_license)
                 staging = target / STAGING_DIR
-                if current.state == "foreign" and os.path.lexists(staging):
+                # Without a marker nothing in there is ours, also when it reads as absent.
+                if current.marker is None and os.path.lexists(staging):
                     raise DatasetError(
                         f"{staging} is in the way: the download uses a folder of that "
                         "name and deletes it at the end. Move it away."
@@ -610,7 +612,7 @@ class PublicDatasets:
             marker = cls.read_marker(target)
             if not marker or not spec.owns(marker):
                 raise DatasetError(
-                    f"{target} is not a downloaded Cubert dataset (no marker for "
+                    f"{target} is not a download of '{spec.name}' (no marker for "
                     f"{spec.source}); refusing to delete it."
                 )
             freed = cls._du(target)

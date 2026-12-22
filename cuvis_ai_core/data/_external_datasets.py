@@ -260,7 +260,7 @@ class _Ready:
 def _require_disk_space(missing: dict[Path, ExternalFile], target: Path) -> None:
     """Stop before a download that cannot fit; an archive and its contents both count."""
     needed = sum(f.size_bytes + (f.unpacked_bytes or 0) for f in missing.values())
-    needed -= sum(staged.stat().st_size for staged in missing if staged.is_file())
+    needed -= sum(_arrived_bytes(file, staged) for staged, file in missing.items())
     free = shutil.disk_usage(target).free
     if needed > free:
         raise OSError(
@@ -276,13 +276,24 @@ def clear_staging(target: Path) -> None:
 
 def _is_in_place(file: ExternalFile, target: Path) -> bool:
     """A plain file already there with the pinned bytes (an archive is gone once unpacked)."""
-    path = target / file.path
+    if file.unpacked_bytes is not None:
+        return False
+    path = _inside(target, file.path)
     return (
-        file.unpacked_bytes is None
-        and path.is_file()
+        path.is_file()
         and path.stat().st_size == file.size_bytes
         and sha256_of(path) == file.sha256
     )
+
+
+def _arrived_bytes(file: ExternalFile, staged: Path) -> int:
+    """How much of ``file`` the staging folder holds for the download to build on."""
+    if not staged.is_file():
+        return 0
+    found = staged.stat()
+    if found.st_nlink > 1 and found.st_size != file.size_bytes:
+        return 0  # a backup tool's hard link: writing on would change its copy
+    return found.st_size
 
 
 def _progress_reporter(
@@ -347,21 +358,21 @@ def _fetch(
 
     ``bytes_before`` counts the files before this one, for the progress.
     """
-    size = staged.stat().st_size if staged.is_file() else 0
+    size = _arrived_bytes(file, staged)
     if size == file.size_bytes:
         report(bytes_before + size)
         return
-    if size and staged.stat().st_nlink > 1:
-        staged.unlink()  # a backup tool's hard link: writing on would change its copy
-        size = 0
     response, size = _open(file.url, size)
     with response:
         length = response.headers.get("Content-Length")
         if length is not None and size + int(length) != file.size_bytes:
             # Another file or an error page: refused before it replaces anything.
             raise _wrong_size(file, size + int(length))
-        with staged.open("ab" if size else "wb") as out:
-            while size <= file.size_bytes and (chunk := response.read(_CHUNK)):
+        if not size:
+            staged.unlink(missing_ok=True)
+        with staged.open("ab") as out:
+            # read1 returns what is there; read has no limit for a negative chunk length.
+            while size <= file.size_bytes and (chunk := response.read1(_CHUNK)):
                 out.write(chunk)
                 size += len(chunk)
                 report(bytes_before + min(size, file.size_bytes))
@@ -448,6 +459,12 @@ class _Entry(NamedTuple):
 _NOT_ON_WINDOWS = frozenset('\\:*?"<>|') | {chr(code) for code in range(32)}
 """Characters no file name has on Windows."""
 
+_WINDOWS_DEVICES = frozenset(
+    ["con", "prn", "aux", "nul", "conin$", "conout$"]
+    + [f"{port}{number}" for port in ("com", "lpt") for number in "123456789¹²³"]
+)
+"""Names Windows keeps for devices, whatever extension follows."""
+
 
 def _unpack_entries(
     entries: Iterable[_Entry], file: ExternalFile, ready: _Ready
@@ -465,6 +482,10 @@ def _unpack_entries(
             or set(entry.name) & _NOT_ON_WINDOWS
             # "..", and names that Windows changes: it drops trailing dots and spaces.
             or any(part[-1] in ". " for part in parts)
+            or any(
+                part.split(".")[0].rstrip().casefold() in _WINDOWS_DEVICES
+                for part in parts
+            )
             or first.startswith(MARKER_NAME)
             or first == STAGING_DIR
         ):
