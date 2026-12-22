@@ -1,11 +1,11 @@
 # cuvis-ai-core
 
-The **framework** underneath Cuvis.AI. Provides the `Node` base class and typed port system,
+The **framework** underneath CUVIS.AI. Provides the `Node` base class and typed port system,
 the pipeline graph builder/executor, the plugin loader, serialization & restore, a
 PyTorch-Lightning training stack, and a gRPC server with 10+ services. The server is a thin
 orchestrator that never imports plugin modules — each run composes its own venv.
 
-## Part of the Cuvis.AI ecosystem
+## Part of the CUVIS.AI ecosystem
 
 `cuvis-ai-schemas` (contracts) → **`cuvis-ai-core`** (this repo) → `cuvis-ai` (node library
 + CLIs) → plugins. `cuvis-ai-agentic-skills` = Claude Code plugin; `dev-docs` = internal

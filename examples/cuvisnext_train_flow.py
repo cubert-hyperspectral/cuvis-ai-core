@@ -1,7 +1,7 @@
 """Headless reference driver for the external-GUI training flow.
 
 Drives a running production server through the exact call sequence the
-CuvisNEXT training wizard uses, and asserts the wire behavior the GUI relies
+CUVIS.NEXT training wizard uses, and asserts the wire behavior the GUI relies
 on.
 
 Author the frozen splits.json first (the reference implementation of the GUI
