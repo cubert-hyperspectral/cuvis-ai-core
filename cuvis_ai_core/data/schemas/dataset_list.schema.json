@@ -2,6 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://cuvis.ai/schemas/dataset/dataset_list.schema.json",
   "title": "dataset list --json",
+  "description": "`datasets` holds the sets on Cubert's Hugging Face pages. `external_datasets`, the sets from other hosts, is there only with --external.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "tags", "cameras", "datasets"],
@@ -9,7 +10,8 @@
     "schema_version": {"const": 1},
     "tags": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1},
     "cameras": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1},
-    "datasets": {"type": "array", "items": {"$ref": "#/$defs/dspec"}}
+    "datasets": {"type": "array", "items": {"$ref": "#/$defs/dspec"}},
+    "external_datasets": {"type": "array", "items": {"$ref": "#/$defs/extspec"}}
   },
   "$defs": {
     "dspec": {
@@ -33,6 +35,49 @@
         "camera": {"type": "string", "minLength": 1},
         "description": {"type": "string"},
         "aliases": {"type": "array", "items": {"type": "string", "minLength": 1}}
+      }
+    },
+    "extspec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name", "display_name", "summary", "description", "tags", "title", "authors", "citation",
+        "landing_page", "version", "license", "license_url", "doi", "files", "aliases",
+        "target_dir", "revision", "size_bytes", "link_only", "commercial_use"
+      ],
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "display_name": {"type": "string", "minLength": 1},
+        "summary": {"type": "string", "maxLength": 60},
+        "description": {"type": "string"},
+        "tags": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1},
+        "title": {"type": "string", "minLength": 1},
+        "authors": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1},
+        "citation": {"type": "string", "minLength": 1},
+        "landing_page": {"type": "string", "pattern": "^https://"},
+        "version": {"type": "string", "minLength": 1},
+        "license": {"type": ["string", "null"], "minLength": 1},
+        "license_url": {"type": ["string", "null"], "pattern": "^https://"},
+        "doi": {"type": ["string", "null"], "minLength": 1},
+        "files": {"type": "array", "items": {"$ref": "#/$defs/extfile"}},
+        "aliases": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "target_dir": {"type": "string", "minLength": 1},
+        "revision": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "size_bytes": {"type": "integer", "minimum": 0},
+        "link_only": {"type": "boolean"},
+        "commercial_use": {"type": "boolean"}
+      }
+    },
+    "extfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url", "path", "size_bytes", "sha256", "unpacked_bytes"],
+      "properties": {
+        "url": {"type": "string", "pattern": "^https://"},
+        "path": {"type": "string", "minLength": 1},
+        "size_bytes": {"type": "integer", "minimum": 1},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "unpacked_bytes": {"type": ["integer", "null"], "minimum": 1}
       }
     }
   }

@@ -38,6 +38,9 @@ SCHEMA_VERSION = 1
 LOCK_FILENAME = ".cuvis-cache.lock"
 """Lock file name inside a cache root (models) or a datasets root."""
 
+MARKER_NAME = ".cuvis-dataset.json"
+"""The one file ``PublicDatasets.status`` reads inside a dataset directory."""
+
 EXIT_ERROR = 1
 """Exit code for an operation that failed (message on stderr)."""
 

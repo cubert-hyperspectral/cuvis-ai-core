@@ -2,14 +2,15 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://cuvis.ai/schemas/dataset/dataset_status.schema.json",
   "title": "dataset status / download --json",
-  "description": "Rows are the DSPEC of dataset_list.schema.json plus the DSTATUS fields; download adds `downloaded` and `stale_files`.",
+  "description": "Rows are the DSPEC of dataset_list.schema.json plus the DSTATUS fields; download adds `downloaded` and `stale_files`. `external_datasets`, the sets from other hosts, is there only with --external or when one was named.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "data_dir", "datasets"],
   "properties": {
     "schema_version": {"const": 1},
     "data_dir": {"type": "string", "minLength": 1},
-    "datasets": {"type": "array", "items": {"$ref": "#/$defs/status_row"}}
+    "datasets": {"type": "array", "items": {"$ref": "#/$defs/status_row"}},
+    "external_datasets": {"type": "array", "items": {"$ref": "#/$defs/external_status_row"}}
   },
   "$defs": {
     "status_row": {
@@ -41,6 +42,57 @@
         "files_ok": {"type": ["boolean", "null"]},
         "downloaded": {"type": "boolean"},
         "stale_files": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "external_status_row": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name", "display_name", "summary", "description", "tags", "title", "authors", "citation",
+        "landing_page", "version", "license", "license_url", "doi", "files", "aliases",
+        "target_dir", "revision", "size_bytes", "link_only", "commercial_use",
+        "state", "present", "path", "bytes_on_disk", "files_ok"
+      ],
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "display_name": {"type": "string", "minLength": 1},
+        "summary": {"type": "string", "maxLength": 60},
+        "description": {"type": "string"},
+        "tags": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1},
+        "title": {"type": "string", "minLength": 1},
+        "authors": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1},
+        "citation": {"type": "string", "minLength": 1},
+        "landing_page": {"type": "string", "pattern": "^https://"},
+        "version": {"type": "string", "minLength": 1},
+        "license": {"type": ["string", "null"], "minLength": 1},
+        "license_url": {"type": ["string", "null"], "pattern": "^https://"},
+        "doi": {"type": ["string", "null"], "minLength": 1},
+        "files": {"type": "array", "items": {"$ref": "#/$defs/extfile"}},
+        "aliases": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "target_dir": {"type": "string", "minLength": 1},
+        "revision": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "size_bytes": {"type": "integer", "minimum": 0},
+        "link_only": {"type": "boolean"},
+        "commercial_use": {"type": "boolean"},
+        "state": {"enum": ["present", "damaged", "incomplete", "outdated", "foreign", "absent"]},
+        "present": {"type": "boolean"},
+        "path": {"type": "string", "minLength": 1},
+        "bytes_on_disk": {"type": ["integer", "null"], "minimum": 0},
+        "files_ok": {"type": ["boolean", "null"]},
+        "downloaded": {"type": "boolean"},
+        "stale_files": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "extfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url", "path", "size_bytes", "sha256", "unpacked_bytes"],
+      "properties": {
+        "url": {"type": "string", "pattern": "^https://"},
+        "path": {"type": "string", "minLength": 1},
+        "size_bytes": {"type": "integer", "minimum": 1},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "unpacked_bytes": {"type": ["integer", "null"], "minimum": 1}
       }
     }
   }

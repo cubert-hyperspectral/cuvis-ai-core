@@ -49,24 +49,39 @@ def _json_option(fn: _F) -> _F:
     )(fn)
 
 
+def _external_option(fn: _F) -> _F:
+    return click.option(
+        "--external",
+        is_flag=True,
+        help="With --json: add the datasets from other hosts as external_datasets.",
+    )(fn)
+
+
 def _fail(exc: BaseException) -> None:
     click.echo(f"error: {exc}", err=True)
     sys.exit(EXIT_ERROR)
 
 
-def _rows(
-    statuses: list[ds.DatasetStatus], *, downloaded: bool = False
-) -> list[dict[str, Any]]:
-    extra = {"downloaded": True} if downloaded else {}
-    return [{**s.spec.to_json_dict(), **s.to_json_dict(), **extra} for s in statuses]
+def _payload(
+    data_dir: Path, statuses: list[ds.DatasetStatus], *, external: bool = False
+) -> dict[str, Any]:
+    """The ``--json`` object of ``status`` and ``download``.
 
-
-def _payload(data_dir: Path, rows: list[dict[str, Any]]) -> dict[str, Any]:
-    return {
+    CUVIS.NEXT reads ``datasets``, so rows of external datasets go under a key of
+    their own. The key is there when asked for, or when such a dataset was named.
+    """
+    rows: dict[bool, list[dict[str, Any]]] = {False: [], True: []}
+    for s in statuses:
+        row = {**s.spec.to_json_dict(), **s.to_json_dict()}
+        rows[isinstance(s.spec, ds.ExternalDatasetSpec)].append(row)
+    payload = {
         "schema_version": SCHEMA_VERSION,
         "data_dir": str(data_dir),
-        "datasets": rows,
+        "datasets": rows[False],
     }
+    if external or rows[True]:
+        payload["external_datasets"] = rows[True]
+    return payload
 
 
 def build_cli() -> click.Group:
@@ -78,13 +93,17 @@ def build_cli() -> click.Group:
 
     @cli.command("list")
     @_json_option
+    @_external_option
     @click.option(
-        "--verbose", "-v", is_flag=True, help="Show repo, revision and file counts."
+        "--verbose",
+        "-v",
+        is_flag=True,
+        help="Show repo, revision and file counts; authors and citation.",
     )
-    def list_cmd(as_json: bool, verbose: bool) -> None:
-        """List the public datasets with their pinned revision, size and task labels."""
+    def list_cmd(as_json: bool, external: bool, verbose: bool) -> None:
+        """List the public datasets: size and task, and for external ones the license."""
         if as_json:
-            emit_json(ds.PublicDatasets.list_payload())
+            emit_json(ds.PublicDatasets.list_payload(external=external))
             return
         ds.PublicDatasets.list_datasets(verbose=verbose)
 
@@ -92,15 +111,20 @@ def build_cli() -> click.Group:
     @click.argument("names", nargs=-1)
     @_data_dir_option
     @_json_option
-    def status(names: tuple[str, ...], data_dir: Path, as_json: bool) -> None:
+    @_external_option
+    def status(
+        names: tuple[str, ...], data_dir: Path, as_json: bool, external: bool
+    ) -> None:
         """Report what the datasets folder holds (present, incomplete, outdated, damaged, foreign, absent)."""
         try:
-            statuses = ds.PublicDatasets.status_all(data_dir, list(names) or None)
+            statuses = ds.PublicDatasets.status_all(
+                data_dir, names, external=external or not as_json
+            )
         except ds.DatasetError as exc:
             _fail(exc)
             return
         if as_json:
-            emit_json(_payload(data_dir, _rows(statuses)))
+            emit_json(_payload(data_dir, statuses, external=external))
             return
         click.echo(f"data dir: {data_dir}")
         click.echo(f"{'Name':<30s} {'State':<11s} {'On disk':>10s}  Path")
@@ -124,6 +148,11 @@ def build_cli() -> click.Group:
         is_flag=True,
         help="When refreshing an outdated dataset, delete files the new revision dropped.",
     )
+    @click.option(
+        "--accept-license",
+        is_flag=True,
+        help="Confirm that you may use an external dataset that is not marked free to use.",
+    )
     @_json_option
     @click.option(
         "--progress-json",
@@ -136,6 +165,7 @@ def build_cli() -> click.Group:
         force: bool,
         adopt: bool,
         prune_stale: bool,
+        accept_license: bool,
         as_json: bool,
         progress_json: bool,
     ) -> None:
@@ -158,6 +188,7 @@ def build_cli() -> click.Group:
                     force=force,
                     adopt=adopt,
                     prune_stale=prune_stale,
+                    accept_license=accept_license,
                     progress=progress,
                 )
             except ds.DatasetError as exc:
@@ -177,10 +208,11 @@ def build_cli() -> click.Group:
                 click.echo(str(result.path))
         if as_json:
             statuses = ds.PublicDatasets.status_all(data_dir, [s.name for s in specs])
-            rows = _rows(statuses, downloaded=True)
-            for row in rows:
+            payload = _payload(data_dir, statuses)
+            for row in payload["datasets"] + payload.get("external_datasets", []):
+                row["downloaded"] = True
                 row["stale_files"] = stale_by_name.get(row["name"], [])
-            emit_json(_payload(data_dir, rows))
+            emit_json(payload)
 
     @cli.command()
     @click.argument("names", nargs=-1, required=True)
