@@ -50,6 +50,7 @@ from typing import Any, Iterator, Literal
 
 from cuvis_ai_core.data._external_datasets import (
     EXTERNAL_DATASETS,
+    STAGING_DIR,
     ExternalDatasetSpec,
     clear_staging,
     fetch_files,
@@ -529,6 +530,12 @@ class PublicDatasets:
             fetch: Callable[..., list[str]]
             if isinstance(spec, ExternalDatasetSpec):
                 cls._require_license(spec, accept_license)
+                staging = target / STAGING_DIR
+                if current.state == "foreign" and os.path.lexists(staging):
+                    raise DatasetError(
+                        f"{staging} is in the way: the download uses a folder of that "
+                        "name and deletes it at the end. Move it away."
+                    )
                 fetch = partial(fetch_files, spec)
             else:
                 fetch = partial(cls._fetch_snapshot, *cls._require_hf_hub(), spec)

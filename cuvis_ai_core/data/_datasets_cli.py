@@ -62,6 +62,16 @@ def _fail(exc: BaseException) -> None:
     sys.exit(EXIT_ERROR)
 
 
+def _by_kind(
+    statuses: list[ds.DatasetStatus],
+) -> tuple[list[ds.DatasetStatus], list[ds.DatasetStatus]]:
+    """The datasets on Cubert's Hugging Face pages, and the external ones."""
+    return (
+        [s for s in statuses if not isinstance(s.spec, ds.ExternalDatasetSpec)],
+        [s for s in statuses if isinstance(s.spec, ds.ExternalDatasetSpec)],
+    )
+
+
 def _payload(
     data_dir: Path, statuses: list[ds.DatasetStatus], *, external: bool = False
 ) -> dict[str, Any]:
@@ -70,17 +80,17 @@ def _payload(
     CUVIS.NEXT reads ``datasets``, so rows of external datasets go under a key of
     their own. The key is there when asked for, or when such a dataset was named.
     """
-    rows: dict[bool, list[dict[str, Any]]] = {False: [], True: []}
-    for s in statuses:
-        row = {**s.spec.to_json_dict(), **s.to_json_dict()}
-        rows[isinstance(s.spec, ds.ExternalDatasetSpec)].append(row)
+    cubert_rows, external_rows = (
+        [{**s.spec.to_json_dict(), **s.to_json_dict()} for s in kind]
+        for kind in _by_kind(statuses)
+    )
     payload = {
         "schema_version": SCHEMA_VERSION,
         "data_dir": str(data_dir),
-        "datasets": rows[False],
+        "datasets": cubert_rows,
     }
-    if external or rows[True]:
-        payload["external_datasets"] = rows[True]
+    if external or external_rows:
+        payload["external_datasets"] = external_rows
     return payload
 
 
@@ -129,10 +139,13 @@ def build_cli() -> click.Group:
         click.echo(f"data dir: {data_dir}")
         click.echo(f"{'Name':<30s} {'State':<11s} {'On disk':>10s}  Path")
         click.echo("-" * 110)
-        for s in statuses:
-            click.echo(
-                f"  {s.spec.name:<28s} {s.state:<11s} {format_bytes(s.bytes_on_disk):>10s}  {s.path}"
-            )
+        for number, kind in enumerate(_by_kind(statuses)):
+            if number and kind:
+                click.echo("External datasets")
+            for s in kind:
+                click.echo(
+                    f"  {s.spec.name:<28s} {s.state:<11s} {format_bytes(s.bytes_on_disk):>10s}  {s.path}"
+                )
 
     @cli.command()
     @click.argument("names", nargs=-1, required=True)

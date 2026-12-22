@@ -312,6 +312,7 @@ class _NoDowngrade(HTTPRedirectHandler):
     ) -> Request | None:
         if req.type == "https" and urlsplit(newurl).scheme != "https":
             raise URLError(f"{req.full_url} redirects from https to http")
+        fp.close()  # urllib would read the page that came with it, whatever its size
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -350,6 +351,9 @@ def _fetch(
     if size == file.size_bytes:
         report(bytes_before + size)
         return
+    if size and staged.stat().st_nlink > 1:
+        staged.unlink()  # a backup tool's hard link: writing on would change its copy
+        size = 0
     response, size = _open(file.url, size)
     with response:
         length = response.headers.get("Content-Length")
@@ -441,6 +445,10 @@ class _Entry(NamedTuple):
     member: Any
 
 
+_NOT_ON_WINDOWS = frozenset('\\:*?"<>|') | {chr(code) for code in range(32)}
+"""Characters no file name has on Windows."""
+
+
 def _unpack_entries(
     entries: Iterable[_Entry], file: ExternalFile, ready: _Ready
 ) -> None:
@@ -454,7 +462,7 @@ def _unpack_entries(
         if (
             not (entry.is_dir or entry.is_regular)
             or entry.name.startswith("/")
-            or set(entry.name) & {"\\", ":"}
+            or set(entry.name) & _NOT_ON_WINDOWS
             # "..", and names that Windows changes: it drops trailing dots and spaces.
             or any(part[-1] in ". " for part in parts)
             or first.startswith(MARKER_NAME)

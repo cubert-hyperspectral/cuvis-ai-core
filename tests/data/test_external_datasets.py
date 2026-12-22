@@ -329,7 +329,9 @@ class Host:
         if request.path in self.redirects:
             request.send_response(302)
             request.send_header("Location", self.redirects[request.path])
+            request.send_header("Content-Length", str(10**12))
             request.end_headers()
+            request.wfile.write(b"moved")
             return
         data = self.files.get(request.path)
         if data is None:
@@ -426,6 +428,7 @@ def test_download_places_the_files_and_credits_the_authors(
 
 
 def test_a_redirect_to_a_storage_host_is_followed(tmp_path, host, register):
+    """The page that comes with the redirect is not read, however long it claims to be."""
     file = host.add("stored.csv", CSV)
     host.redirects["/m.csv"] = f"{host.base}/stored.csv"
     register(make_spec(replace(file, url=f"{host.base}/m.csv", path="m.csv")))
@@ -475,6 +478,23 @@ def test_a_partial_answer_nobody_asked_for_does_not_loop(tmp_path, host, registe
     host.range_answer = "unasked"
     PublicDatasets.download("mango", tmp_path)
     assert host.requests == [("/m.csv", None)]
+
+
+@pytest.mark.parametrize("range_answer", ["206", "200"])
+def test_a_hard_linked_partial_file_is_not_written_to(
+    tmp_path, host, register, range_answer
+):
+    """A backup tool may keep a hard link to it."""
+    register(make_spec(host.add("m.csv", CSV)))
+    host.cut_after = 1000
+    with pytest.raises(DatasetError):
+        PublicDatasets.download("mango", tmp_path / "data")
+    (partial,) = (tmp_path / "data" / "Mango_Dry_Matter" / ".download").iterdir()
+    os.link(partial, tmp_path / "backup")
+    host.cut_after, host.range_answer = None, range_answer
+    PublicDatasets.download("mango", tmp_path / "data")
+    assert (tmp_path / "backup").read_bytes() == CSV[:1000]
+    assert tree(tmp_path / "data" / "Mango_Dry_Matter") == {"m.csv": CSV}
 
 
 def test_a_file_that_arrived_complete_is_not_fetched_again(tmp_path, host, register):
@@ -735,6 +755,8 @@ def test_archives_are_unpacked_into_their_folder(tmp_path, host, register, pack)
                 MARKER_NAME,
                 f"./{MARKER_NAME.upper()}",
                 "good.txt.",
+                "what?.txt",
+                "line\nbreak.txt",
                 "folder /file.txt",
                 f"{MARKER_NAME}.tmp",
                 ".download/x",
@@ -876,8 +898,8 @@ def make_directory_link(link: Path, to: Path) -> None:
 
 @pytest.mark.parametrize(
     ("as_archive", "link"),
-    [(False, "raw"), (True, "raw"), (False, ".download")],
-    ids=["plain file", "archive", "staging folder"],
+    [(False, "raw"), (True, "raw")],
+    ids=["plain file", "archive"],
 )
 def test_a_link_in_an_adopted_folder_does_not_lead_outside(
     tmp_path, host, register, as_archive, link
@@ -945,12 +967,33 @@ def test_a_link_in_the_staging_folder_is_not_followed(
         link.symlink_to(mine)
     except OSError:
         pytest.skip("symbolic links need a privilege on this Windows")
+    marker = {"state": "downloading", "dataset": "Mango_Dry_Matter"}
+    (staging.parent / MARKER_NAME).write_text(json.dumps(marker), encoding="utf-8")
     if unpacked:
-        PublicDatasets.download("mango", tmp_path / "data", adopt=True)
+        PublicDatasets.download("mango", tmp_path / "data")
     else:
         with pytest.raises(DatasetError, match="is a link or lies behind one"):
-            PublicDatasets.download("mango", tmp_path / "data", adopt=True)
+            PublicDatasets.download("mango", tmp_path / "data")
     assert mine.read_bytes() == b"mine"
+
+
+@pytest.mark.parametrize("as_link", [False, True], ids=["folder", "link"])
+def test_adopting_does_not_take_over_a_folder_named_like_the_staging_folder(
+    tmp_path, host, register, as_link
+):
+    register(make_spec(host.add("m.csv", CSV)))
+    folder = tmp_path / "Mango_Dry_Matter"
+    folder.mkdir()
+    (folder / "mine.txt").write_bytes(b"mine")
+    kept = tmp_path / "elsewhere" if as_link else folder / ".download"
+    (kept / "unpacked").mkdir(parents=True)
+    (kept / "unpacked" / "mine.csv").write_bytes(b"mine")
+    if as_link:
+        make_directory_link(folder / ".download", kept)
+    with pytest.raises(DatasetError, match=r"\.download is in the way.*Move it away"):
+        PublicDatasets.download("mango", tmp_path, adopt=True)
+    assert (kept / "unpacked" / "mine.csv").read_bytes() == b"mine"
+    assert state(tmp_path) == "foreign" and host.requests == []
 
 
 # ----------------------------------------------------------------------------
@@ -1031,8 +1074,14 @@ def test_cli_keeps_external_rows_under_their_own_key(
         assert row["state"] == "present" and row["downloaded"] is True
         assert row["stale_files"] == []
 
+    assert run_cli("status", "barley", "lentils", *where).stdout.index("Lentils ") < (
+        run_cli("status", "barley", "lentils", *where).stdout.index("External")
+    )
     listed = run_cli("status", *where).stdout
-    assert re.search(r"Barley\s+present", listed) and "Wheat" not in listed
+    assert "Wheat" not in listed
+    cuberts, heading, others = listed.partition("External datasets")
+    assert heading and "Barley" not in cuberts
+    assert re.search(r"Barley\s+present", others) and "Lentils" not in others
     default = json.loads(run_cli("status", *where, "--json").stdout)
     assert "external_datasets" not in default and len(default["datasets"]) == 7
     flagged = json.loads(run_cli("status", *where, "--json", "--external").stdout)
