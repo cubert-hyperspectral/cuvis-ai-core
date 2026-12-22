@@ -16,7 +16,7 @@ The rules every engine follows:
   file, :func:`tensor_fingerprint` for tensors in memory), so retrained weights never pick up
   a stale engine. A node may prefer a folder of its own (next to its checkpoint, or an explicit
   ``engine_dir``); the fallback, and the default, is :func:`engine_root` in the cuvis-ai model
-  cache, which a CuvisNEXT child environment keeps across runs. Engines in the flat folders of
+  cache, which a CUVIS.NEXT child environment keeps across runs. Engines in the flat folders of
   earlier releases are still found.
 - Build: once per engine under a file lock (``<engine>.lock``), so concurrent loads build it
   once and the others load the result. The engine and its record are written under temporary
@@ -273,7 +273,7 @@ def engine_root(namespace: str) -> Path:
     ``$CUVIS_AI_TRT_ENGINE_DIR/<namespace>`` when that variable is set, else
     ``<model cache>/trt_engines/<namespace>`` in the cuvis-ai model cache
     (``$CUVIS_MODEL_CACHE_DIR``, else ``~/.cuvis_runs/model_cache``). The model cache
-    outlives a CuvisNEXT run, unlike the home folder of its child environment.
+    outlives a CUVIS.NEXT run, unlike the home folder of its child environment.
 
     Parameters
     ----------

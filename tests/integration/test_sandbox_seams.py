@@ -10,7 +10,7 @@ The child runs untrusted plugin code, so it never receives an HF token:
 ``HF_TOKEN`` / ``HUGGINGFACE_HUB_TOKEN`` are stripped and the child runs
 ``HF_HUB_OFFLINE=1`` against the shared model cache. Gated weights are
 provisioned into that cache out-of-band by a trusted tool (the
-``download-model`` CLI or the CuvisNEXT action).
+``download-model`` CLI or the CUVIS.NEXT action).
 """
 
 from __future__ import annotations

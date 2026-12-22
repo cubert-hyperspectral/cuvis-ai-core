@@ -233,7 +233,7 @@ engine = te.TensorRTEngine(path, "cuda")
 
 - An engine folder is keyed by a fingerprint of the weights. A build goes to the node's preferred
   folder (next to a checkpoint, an explicit `engine_dir`) and, when that is not writable, to
-  `<model cache>/trt_engines/<plugin>/<fingerprint>/` (`$CUVIS_MODEL_CACHE_DIR`, which a CuvisNEXT child
+  `<model cache>/trt_engines/<plugin>/<fingerprint>/` (`$CUVIS_MODEL_CACHE_DIR`, which a CUVIS.NEXT child
   keeps across runs; `$CUVIS_AI_TRT_ENGINE_DIR` overrides the root). Flat folders of earlier releases
   and `~/.cache/cuvis-ai/tensorrt/<plugin>` are still searched.
 - One file lock per engine: concurrent loads build it once. The engine and its JSON build record are

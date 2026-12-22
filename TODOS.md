@@ -24,7 +24,7 @@
 - **Why:** The two CLIs follow different rules for the same situation, and a script that drives
   both has to handle both.
 - **Pros:** One contract; a connection blip on one dataset no longer costs the ones after it.
-- **Cons:** A second consumer check: CuvisNEXT reads the dataset CLI's events and exit code too.
+- **Cons:** A second consumer check: CUVIS.NEXT reads the dataset CLI's events and exit code too.
 - **Context:** `cuvis_ai_core/data/_model_weights_cli.py` (the `download` loop, `_download_rows`
   and the summary line) is the shape to copy; the `--json` rows reuse the `reason` field.
 - **Depends on / blocked by:** nothing.
@@ -100,9 +100,9 @@
   retry the client has to implement, and a load deadline has to leave room for a cold weights
   download.
 - **Context:** `grpc/orchestrator_bridge.py` (`_owning_child`, `_call_child_with_error_propagation`),
-  `grpc/production_server.py` (`max_workers`); the CuvisNEXT classifier puts `ABORTED` in its
+  `grpc/production_server.py` (`max_workers`); the CUVIS.NEXT classifier puts `ABORTED` in its
   transport bucket until it gains a retry-in-place branch.
-- **Depends on / blocked by:** a client-side `ABORTED` branch in CuvisNEXT `classify_error`.
+- **Depends on / blocked by:** a client-side `ABORTED` branch in CUVIS.NEXT `classify_error`.
 
 ## Resolve a plugin's git tag once per process
 
@@ -127,7 +127,7 @@
   `uv sync` (minutes) and the child's endpoint / health poll (up to 120 s) run to completion, then
   the load notices the close and disposes of what it created. Server shutdown returns from its
   RPC layer within the close bound, yet the process exits only once those worker threads finish
-  (the executor joins them at interpreter exit), so a service manager, or the CuvisNEXT app that
+  (the executor joins them at interpreter exit), so a service manager, or the CUVIS.NEXT app that
   kills the server 8 s after Ctrl+Break, ends up killing a server that already said goodbye.
 - **Why:** A bounded shutdown at the process level, and no throwaway spawn for a session that is
   gone.

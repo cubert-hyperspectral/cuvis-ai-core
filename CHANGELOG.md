@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `NodeRegistry.get` answers a full class path only with the class at that path: a loaded plugin class, the built-in, or an import of that module. Until now, a full path that matched no loaded class exactly was answered by a loaded plugin class of the same name in another module, so a pipeline that names a built-in could run a plugin's class without a word when the built-in manifest was not loaded. A saved pipeline whose path no longer exists now fails to load, and the error lists the paths of the loaded classes of that name. Simple names resolve as before.
+- Product names in capitals (CUVIS.NEXT, CUVIS.AI) in `CLAUDE.md`, `TODOS.md`, two docs pages, the package description, one example, and the docstrings and the environment note of the orchestrator and the TensorRT engine cache; identifiers keep their spelling. `cuvis_ai_core/data/` and its docs page follow.
 - Lock: docutils 0.22.4 to 0.23.2 (CVE-2026-144963, CVE-2026-144966). It comes in through twine only, a development dependency.
 - CI: the pip-audit step ignores CVE-2026-137940 (pillow 13.0.0, an ImageMath division that crashes the process). No pillow release has a fix yet, and cuvis-ai-core uses no ImageMath.
 

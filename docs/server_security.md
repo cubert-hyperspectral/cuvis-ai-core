@@ -6,7 +6,7 @@ and import it, load checkpoints, and read and write files through the path field
 started the server. Treat access to the port as access to that account.
 
 The defaults keep the server on the local machine. The settings below let a launcher, such as
-CuvisNEXT, limit what a local caller can do, and let an operator expose the server on a network
+CUVIS.NEXT, limit what a local caller can do, and let an operator expose the server on a network
 with a token and TLS.
 
 ## Settings
@@ -36,7 +36,7 @@ notebooks and tests. On a shared machine, set a token.
 
 ## A launcher on the same machine
 
-A launcher that starts the server for its own use (CuvisNEXT does) should set all three of
+A launcher that starts the server for its own use (CUVIS.NEXT does) should set all three of
 `CUVIS_GRPC_TOKEN`, `CUVIS_ALLOWED_ROOTS` and `CUVIS_PLUGINS_DIR`.
 
 ### Token
@@ -60,7 +60,7 @@ stub = cuvis_ai_pb2_grpc.CuvisAIServiceStub(channel)
 
 `call_metadata(token)` returns the metadata list for a single call instead.
 
-A launcher that keeps its token to itself, as CuvisNEXT does, leaves other clients (a notebook,
+A launcher that keeps its token to itself, as CUVIS.NEXT does, leaves other clients (a notebook,
 `cuvis-ai-ui`) without it. To call the server from those as well, start the server yourself with a
 token you choose and give the launcher and every client the same value.
 

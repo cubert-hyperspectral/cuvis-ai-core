@@ -72,7 +72,7 @@ def model_cache_env(parent_env: Mapping[str, str]) -> dict[str, str]:
     ``TORCH_HOME`` and ``HF_HUB_OFFLINE=1`` unless the operator already set them.
     ``HF_HUB_OFFLINE=1`` keeps the untrusted, token-less child off the network;
     weights are provisioned out-of-band by a trusted tool (the ``download-model``
-    CLI or the CuvisNEXT action). Creates the target dirs so the first write
+    CLI or the CUVIS.NEXT action). Creates the target dirs so the first write
     succeeds.
     """
     cache = model_cache_dir()

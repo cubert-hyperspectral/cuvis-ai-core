@@ -169,7 +169,7 @@ class CacheKey:
         different HEAD or dirty state.
         """
         lines = [
-            "# Cuvis.AI composed environment",
+            "# CUVIS.AI composed environment",
             "",
             "This directory is a child venv composed by the cuvis-ai-core "
             "orchestrator. Its name is a content hash; this file records what "

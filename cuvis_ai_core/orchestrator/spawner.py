@@ -30,7 +30,7 @@ inherits:
   ``HUGGINGFACE_HUB_TOKEN`` included: the child runs untrusted plugin code,
   so it never receives the token. Gated weights are provisioned into the
   shared cache out-of-band by a trusted tool (the ``download-model`` CLI or
-  the CuvisNEXT provisioning action); see ``model_cache`` and the
+  the CUVIS.NEXT provisioning action); see ``model_cache`` and the
   sandbox-seams tests.
 - The server's own token (``CUVIS_GRPC_TOKEN``) is excluded too. The child
   gets a fresh token of its own instead (``CUVIS_RUNTIME_TOKEN``), checks it
