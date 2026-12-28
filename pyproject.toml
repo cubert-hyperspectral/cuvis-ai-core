@@ -56,7 +56,7 @@ dependencies = [
     #   aiohttp CVE-2026-34993 / 47265, CVE-2026-111065 / 111066 / 111748..111750
     #     (via the huggingface / fsspec stack)
     "gitpython>=3.2.1",
-    "idna>=3.18",
+    "idna>=3.22",
     "urllib3>=2.8.0",
     "aiohttp>=3.14.5",
     # Type hints and validation
