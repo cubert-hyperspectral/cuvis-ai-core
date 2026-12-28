@@ -109,7 +109,7 @@ dev = [
     "jsonschema>=4.20",
     # Comment-preserving YAML round-trip for scripts/emit_metadata.py
     "ruamel.yaml>=0.18",
-    "ipympl>=0.9.8",
+    "ipympl>=0.10.0",
     "ipdb>=0.13.13",
     # Security and packaging tools
     "twine>=6.2.0",
