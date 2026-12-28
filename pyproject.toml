@@ -44,7 +44,7 @@ dependencies = [
     "grpcio-health-checking>=1.76.0",
     # Utilities and logging
     "loguru>=0.7.3",
-    "pyyaml>=6.0.3",
+    "pyyaml>=6.0.5",
     "numpy>=2.4.1",
     "opencv-python-headless>=4.13.0.92",
     "pillow>=13.0.0",  # 35 advisories against 12.3.0 (CVE-2026-96636 and later)
