@@ -46,7 +46,7 @@ dependencies = [
     "loguru>=0.7.3",
     "pyyaml>=6.0.3",
     "numpy>=2.4.1",
-    "opencv-python-headless>=4.13.0.92",
+    "opencv-python-headless>=5.1.0.95",
     "pillow>=13.0.0",  # 35 advisories against 12.3.0 (CVE-2026-96636 and later)
     # Security floors for transitively-pulled packages, raised here so downstream
     # plugins inherit the fix instead of pinning each individually:
